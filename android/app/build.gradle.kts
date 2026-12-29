@@ -68,6 +68,13 @@ android {
             packaging {
                 jniLibs {
                     useLegacyPackaging = true
+                    // abiFilters alone does not strip AAR-provided libs for
+                    // other ABIs; exclude them so only arm64-v8a ships.
+                    excludes += listOf(
+                        "lib/armeabi-v7a/**",
+                        "lib/x86/**",
+                        "lib/x86_64/**",
+                    )
                 }
             }
         }
