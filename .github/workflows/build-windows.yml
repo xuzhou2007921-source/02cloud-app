@@ -1,0 +1,55 @@
+name: Build Windows
+
+# Phase 2: Windows build of the from-scratch 02 云 app.
+# Shell = Flutter (shared with Android); core = official sing-box
+# windows-amd64 binary run as a subprocess with wintun TUN (admin
+# elevation) and system-proxy fallback. See docs/windows-plan.md.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  # Pin: keep in sync with libbox version used on Android.
+  SING_BOX_VERSION: "1.14.12"
+  FLUTTER_VERSION: "3.50.3"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - name: Fetch sing-box core (official release)
+        shell: pwsh
+        run: |
+          $v = $env:SING_BOX_VERSION
+          $url = "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-windows-amd64.zip"
+          Invoke-WebRequest $url -OutFile sing-box.zip
+          Expand-Archive sing-box.zip -DestinationPath core-tmp
+          New-Item -ItemType Directory -Force windows/core | Out-Null
+          Copy-Item "core-tmp/sing-box-$v-windows-amd64/sing-box.exe" windows/core/
+          Copy-Item "core-tmp/sing-box-$v-windows-amd64/libcronet.dll" windows/core/ -ErrorAction SilentlyContinue
+      - name: Build
+        run: |
+          flutter pub get
+          flutter build windows --release
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $out = "build/windows/x64/runner/Release"
+          Copy-Item windows/core/sing-box.exe $out/
+          Copy-Item windows/core/libcronet.dll $out/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$out/*" -DestinationPath 02Cloud-windows-amd64-portable.zip
+          Get-FileHash 02Cloud-windows-amd64-portable.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  02Cloud-windows-amd64-portable.zip" } |
+            Out-File -Encoding ascii SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 02cloud-windows
+          path: |
+            02Cloud-windows-amd64-portable.zip
+            SHA256SUMS

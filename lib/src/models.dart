@@ -1,0 +1,158 @@
+/// Data models mirroring the portal client API (see portal-3xui app.py
+/// /api/client/*). Node credentials arrive at runtime from the portal;
+/// nothing node-specific is compiled into the app.
+class PortalNode {
+  final String name;
+  final String protocol; // hysteria2 | vless
+  final String host;
+  final int port;
+  final String credential;
+  final Map<String, String> params;
+
+  const PortalNode({
+    required this.name,
+    required this.protocol,
+    required this.host,
+    required this.port,
+    required this.credential,
+    required this.params,
+  });
+
+  factory PortalNode.fromJson(Map<String, dynamic> j) => PortalNode(
+    name: (j['name'] ?? '') as String,
+    protocol: (j['protocol'] ?? '') as String,
+    host: (j['host'] ?? '') as String,
+    port: (j['port'] as num?)?.toInt() ?? 443,
+    credential: (j['credential'] ?? '') as String,
+    params: ((j['params'] as Map?) ?? const {}).map(
+      (k, v) => MapEntry(k.toString(), v.toString()),
+    ),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'protocol': protocol,
+    'host': host,
+    'port': port,
+    'credential': credential,
+    'params': params,
+  };
+
+  String get protocolLabel => protocol == 'hysteria2' ? 'Hysteria2' : 'VLESS';
+}
+
+class TrafficInfo {
+  final int up;
+  final int down;
+  final int used;
+  final int total; // 0 = unlimited
+  final int expiryTimeMs; // 0 = never
+  final bool enable;
+  final int limitIp;
+
+  const TrafficInfo({
+    required this.up,
+    required this.down,
+    required this.used,
+    required this.total,
+    required this.expiryTimeMs,
+    required this.enable,
+    required this.limitIp,
+  });
+
+  factory TrafficInfo.fromJson(Map<String, dynamic> j) => TrafficInfo(
+    up: (j['up'] as num?)?.toInt() ?? 0,
+    down: (j['down'] as num?)?.toInt() ?? 0,
+    used: (j['used'] as num?)?.toInt() ?? 0,
+    total: (j['total'] as num?)?.toInt() ?? 0,
+    expiryTimeMs: (j['expiry_time'] as num?)?.toInt() ?? 0,
+    enable: j['enable'] == true,
+    limitIp: (j['limit_ip'] as num?)?.toInt() ?? 0,
+  );
+
+  int get remaining => total <= 0 ? -1 : (total - used).clamp(0, total);
+  double? get usedRatio => total <= 0 ? null : (used / total).clamp(0.0, 1.0);
+  DateTime? get expiry => expiryTimeMs <= 0
+      ? null
+      : DateTime.fromMillisecondsSinceEpoch(expiryTimeMs);
+  int? get daysLeft {
+    final e = expiry;
+    if (e == null) return null;
+    return e.difference(DateTime.now()).inDays;
+  }
+}
+
+class MeInfo {
+  final String username;
+  final bool isAdmin;
+  final String siteName;
+  final String announcement;
+  final int announcementUpdatedAt;
+  final TrafficInfo traffic;
+  final int usageToday;
+  final int usageYesterday;
+  final int usageLast7;
+  final String? latestAndroidVersion;
+
+  const MeInfo({
+    required this.username,
+    required this.isAdmin,
+    required this.siteName,
+    required this.announcement,
+    required this.announcementUpdatedAt,
+    required this.traffic,
+    required this.usageToday,
+    required this.usageYesterday,
+    required this.usageLast7,
+    required this.latestAndroidVersion,
+  });
+
+  factory MeInfo.fromJson(Map<String, dynamic> j) {
+    final ann = (j['announcement'] as Map?) ?? const {};
+    final usage = (j['usage'] as Map?) ?? const {};
+    final latest = (j['latest_client'] as Map?) ?? const {};
+    final android = (latest['android'] as Map?) ?? const {};
+    final user = (j['user'] as Map?) ?? const {};
+    return MeInfo(
+      username: (user['username'] ?? '') as String,
+      isAdmin: user['is_admin'] == true,
+      siteName: (j['site_name'] ?? '02 云') as String,
+      announcement: (ann['text'] ?? '') as String,
+      announcementUpdatedAt: (ann['updated_at'] as num?)?.toInt() ?? 0,
+      traffic: TrafficInfo.fromJson(
+        ((j['traffic'] as Map?) ?? const {}).cast<String, dynamic>(),
+      ),
+      usageToday: (usage['today'] as num?)?.toInt() ?? 0,
+      usageYesterday: (usage['yesterday'] as num?)?.toInt() ?? 0,
+      usageLast7: (usage['last7_total'] as num?)?.toInt() ?? 0,
+      latestAndroidVersion: android['version'] as String?,
+    );
+  }
+}
+
+enum RouteMode { rule, global, direct }
+
+extension RouteModeLabel on RouteMode {
+  String get label => switch (this) {
+    RouteMode.rule => '规则',
+    RouteMode.global => '全局',
+    RouteMode.direct => '直连',
+  };
+  String get key => name;
+  static RouteMode fromKey(String? k) => RouteMode.values.firstWhere(
+    (m) => m.name == k,
+    orElse: () => RouteMode.rule,
+  );
+}
+
+String fmtBytes(num n) {
+  var v = n.toDouble();
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  if (i == 0) return '${v.toInt()} B';
+  return '${v.toStringAsFixed(v >= 100 ? 0 : 1)} ${units[i]}';
+}
