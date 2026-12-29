@@ -2308,7 +2308,7 @@ class _MeTab extends StatelessWidget {
                 const Divider(indent: 51),
                 _SettingRow(
                   icon: Icons.language,
-                  title: '打开 02yun.top',
+                  title: '打开 02 云网站',
                   subtitle: '02yun.top',
                   trailing: Icon(
                     Icons.open_in_new,
@@ -2370,7 +2370,7 @@ class _MeTab extends StatelessWidget {
                     if (!context.mounted) return;
                     final l = s.me?.latestVersion(isWindows: _isWindows);
                     if (l != null && compareVersions(l, appVersion) > 0) {
-                      _snack(context, '发现新版本 $l，请到 02yun.top 下载');
+                      _snack(context, '有新版本 $l，打开 02yun.top 登录后下载');
                     } else {
                       _snack(context, '已是最新版本');
                     }
@@ -2567,7 +2567,7 @@ class _MeTab extends StatelessWidget {
             Text(
               '02 云官方客户端，登录账号自动导入订阅。\n\n'
               '代理核心：sing-box（github.com/SagerNet/sing-box），'
-              'GPL-3.0 开源协议。本应用源码随 02yun.top 提供。',
+              'GPL-3.0 开源协议。本应用源码在 02 云网站提供。',
               style: TextStyle(color: _muted(c), fontSize: 13.5, height: 1.45),
             ),
           ],
