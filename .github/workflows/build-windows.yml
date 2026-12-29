@@ -66,10 +66,11 @@ jobs:
           flutter build windows --release 2>&1 | Tee-Object build.log
           if ($LASTEXITCODE -ne 0) {
             # Surface compiler errors as annotations (job logs need auth).
-            Get-Content build.log |
-              Select-String -Pattern 'error|Error|FAILED|warning C' |
-              Select-Object -First 40 |
-              ForEach-Object { Write-Host "::error::$($_.Line.Trim())" }
+            $lines = Get-Content build.log
+            ($lines | Select-String -Pattern 'error|Error|FAILED|warning C' |
+              Select-Object -First 30).Line +
+            ($lines | Select-Object -Last 15) |
+              ForEach-Object { Write-Host "::error::$($_.Trim())" }
             exit $LASTEXITCODE
           }
       - name: Upload build log
