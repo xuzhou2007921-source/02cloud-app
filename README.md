@@ -64,6 +64,16 @@ flutter build apk --release --target-platform android-arm64
   设置；CI 产出 Inno Setup 安装包 + 便携 zip（sing-box 校验和锁定）。
   Windows 首次真机验证待 CI 构建后进行。
 
+- **2.0.2 (2026-12-29)**：Windows 版上线 + 新 logo（深蓝底蓝紫渐变云
+  汇成「2」，全端图标/登录/顶栏/门户 favicon 同步替换粉色兔耳图）。
+  Windows：sing-box.exe 子进程，TUN 模式连接时 UAC 提权 helper，
+  取消提权自动降级系统代理（WinINET，原值多重恢复），DPAPI 令牌
+  存储，托盘/最小化到托盘/开机自启/单实例，桌面侧栏布局。
+  GitHub 仓库公开（github.com/xuzhou2007921-source/02cloud-app，
+  GPL-3.0 源码随 Release 提供），Actions 构建安装包+便携 zip。
+  安卓/Windows 2.0.2 均已托管门户（主页卡/一键订阅/下载页，
+  latest_client 双平台 2.0.2）；Windows 未真机验证、未签名
+  （SmartScreen 提示预期内）。
 - **2.0.1 (2026-12-29)**：用户真机试装 2.0.0（登录/节点/我的页正常，
   但首页截图显示「连接失败」，原因待日志确认）。全 UI 打磨：自定义
   底栏（滑动指示器、edge-to-edge）、登录/首页/节点/我的/弹窗/底部
@@ -72,13 +82,14 @@ flutter build apk --release --target-platform android-arm64
   脱敏可复制，首页失败态可直达）；连接流程修复：VPN 授权与通知
   权限弹窗不再叠加、核心启动失败重置 command server 以便重试、
   前台服务类型显式声明、规则集缺失时不再启动时远程下载。
-  APK 未托管门户，等用户复测。
+  用户复测通过。
 - **2.0.0 (2026-12-29)**：首版 MVP，用户真机试装。
 
 ## 已知限制
 
-- VPN 实际连通仍待用户复测确认（2.0.0 截图为连接失败）；2.0.1
-  内置日志页用于定位。
+- 安卓用户复测通过（2026-12-29 晚）；Windows 待真机验证
+  （UAC/TUN/降级代理恢复/托盘/自启/卸载，清单见
+  docs/windows-plan.md），未签名有 SmartScreen 警告。
 - 延迟测速需连接后（urltest 经核心）。
 - 分应用代理配置层已支持，UI 未做。
 - Windows 已实现但未经真机验证：需 GitHub 仓库跑 CI 出包后在
