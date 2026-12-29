@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -7,11 +8,15 @@ import 'core.dart';
 import 'models.dart';
 import 'portal_api.dart';
 import 'storage.dart';
+import 'windows_core.dart';
+import 'windows_platform.dart';
 
 class AppState extends ChangeNotifier {
   final PortalApi api = PortalApi();
   final Storage storage = Storage();
-  final AndroidCore core = AndroidCore();
+  late final ProxyCore core = Platform.isWindows
+      ? WindowsCore(modePreference: () => storage.winConnectMode)
+      : AndroidCore();
 
   bool ready = false;
   String? token;
@@ -26,6 +31,20 @@ class AppState extends ChangeNotifier {
   bool testingLatency = false;
   ({int up, int down}) sessionTraffic = (up: 0, down: 0);
   String? lastError;
+
+  /// Windows HKCU Run-key autostart state (cached for the settings UI).
+  bool autostart = false;
+
+  Future<void> setAutostart(bool v) async {
+    autostart = v;
+    notifyListeners();
+    final ok = await WindowsPlatform.instance.setAutostart(v);
+    if (!ok) {
+      autostart = await WindowsPlatform.instance.autostartEnabled();
+      notifyListeners();
+    }
+  }
+
   String? _clashSecret;
   ClashApi? _clash;
   Timer? _trafficTimer;
@@ -34,6 +53,10 @@ class AppState extends ChangeNotifier {
 
   bool get loggedIn => token != null;
   bool get connected => coreState == CoreState.running;
+
+  /// Active transport label for the UI ('TUN' / '系统代理'), Windows
+  /// mainly; null when not connected.
+  String? get transportLabel => connected ? core.transportLabel : null;
   bool get transitioning =>
       coreState == CoreState.starting || coreState == CoreState.stopping;
   RouteMode get routeMode => storage.routeMode;
@@ -56,6 +79,15 @@ class AppState extends ChangeNotifier {
 
   Future<void> init() async {
     await storage.init();
+    if (Platform.isWindows) {
+      WindowsPlatform.instance.installHandler();
+      await WindowsPlatform.instance.setCloseToTray(storage.closeToTray);
+      // Restore a system proxy / stop a core left by a crashed session
+      // before any auto-connect.
+      await core.recoverStaleState();
+      autostart = await WindowsPlatform.instance.autostartEnabled();
+      _updateTray();
+    }
     selectedNode = storage.selectedNode;
     nodes = storage.cachedNodes();
     core.stateStream.listen((s) async {
@@ -66,6 +98,7 @@ class AppState extends ChangeNotifier {
       } else if (s == CoreState.running) {
         lastError = null;
       }
+      if (Platform.isWindows) _updateTray();
       if (s == CoreState.running) {
         _startTrafficPolling();
         refreshLatency();
@@ -97,6 +130,9 @@ class AppState extends ChangeNotifier {
       await refresh();
     } on PortalException catch (e) {
       loadError = e.message;
+      rethrow;
+    } catch (e) {
+      loadError = '$e';
       rethrow;
     } finally {
       busy = false;
@@ -150,20 +186,30 @@ class AppState extends ChangeNotifier {
       await refresh();
       if (nodes.isEmpty) throw CoreException(loadError ?? '暂无可用节点');
     }
-    final granted = await core.prepareVpn();
+    final granted = await core.prepare();
     if (!granted) throw CoreException('需要允许 VPN 权限才能连接');
     _clashSecret = ClashApi.newSecret();
-    _clash = ClashApi(_clashSecret!);
-    final config = SingBoxConfig.buildJson(
-      nodes: nodes,
-      mode: routeMode,
-      clashSecret: _clashSecret!,
-      ruleSetDir: await core.ruleSetDir(),
-      logPath: await core.logFilePath(),
-      includePackages: storage.perAppPackages,
-    );
+    final ruleSetDir = await core.ruleSetDir();
+    final logPath = await core.logFilePath();
     try {
-      await core.start(config);
+      // The core decides the concrete inbound (Android TUN; Windows
+      // TUN with system-proxy fallback) and ports, then asks us to
+      // build the matching config.
+      await core.start(
+        (plan) => SingBoxConfig.buildJson(
+          nodes: nodes,
+          mode: routeMode,
+          clashSecret: _clashSecret!,
+          ruleSetDir: ruleSetDir,
+          logPath: logPath,
+          includePackages: storage.perAppPackages,
+          inbound: plan.inbound,
+          mixedPort: plan.mixedPort,
+          clashPort: plan.clashPort,
+        ),
+        clashSecret: _clashSecret!,
+      );
+      _clash = ClashApi(_clashSecret!, port: core.clashPort);
     } on CoreException catch (e) {
       lastError = e.message;
       notifyListeners();
@@ -171,6 +217,7 @@ class AppState extends ChangeNotifier {
     }
     // Apply remembered selection once the control plane is up.
     unawaited(_applySelection());
+    unawaited(refreshLatency());
   }
 
   Future<void> _applySelection() async {
@@ -246,6 +293,18 @@ class AppState extends ChangeNotifier {
 
   Future<String> fetchLogs() => core.fetchLogs();
   Future<void> clearLogs() => core.clearLogs();
+
+  void _updateTray() {
+    final label = transportLabel;
+    unawaited(
+      WindowsPlatform.instance.setTrayState(
+        connected: connected,
+        tooltip: connected
+            ? '02 云 · 已连接${label == null ? '' : '（$label）'}'
+            : '02 云 · 未连接',
+      ),
+    );
+  }
 
   void _startTrafficPolling() {
     _trafficTimer?.cancel();

@@ -54,3 +54,18 @@ android/keystore.properties
 # sing-box core artifacts (rebuilt/fetched, see docs/core-spike.md)
 android/app/libs/*.aar
 core/
+
+# Windows core binaries (fetched pinned in CI, see build-windows.yml)
+windows/core/
+# Installer output / packaged artifacts
+installer/Output/
+02Cloud-*-windows-amd64-*.zip
+02Cloud-*-windows-amd64-*.exe
+SHA256SUMS
+# Logo generation working files (keep only the chosen PNG)
+assets/logo/media-generation-*
+# Local secrets, never commit
+.env
+.env.*
+*.pem
+*.key

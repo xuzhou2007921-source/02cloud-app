@@ -9,15 +9,69 @@ import 'config_gen.dart';
 
 enum CoreState { stopped, starting, running, stopping, error }
 
+/// Concrete parameters the core settled on for one start attempt. The
+/// config builder receives this so the generated sing-box config matches
+/// reality (inbound kind after the Windows elevation decision, probed
+/// free ports).
+class StartPlan {
+  final InboundKind inbound;
+  final int mixedPort;
+  final int clashPort;
+  const StartPlan({
+    required this.inbound,
+    this.mixedPort = SingBoxConfig.mixedPort,
+    this.clashPort = SingBoxConfig.clashApiPort,
+  });
+}
+
+typedef ConfigBuilder = String Function(StartPlan plan);
+
 /// Abstraction over the proxy core so Android (libbox in-process) and
-/// Windows (sing-box subprocess, phase 2) share the UI/logic. Control
-/// plane (selector, latency, traffic) goes through the core's Clash API
-/// on both platforms.
+/// Windows (sing-box subprocess) share the UI/logic. Control plane
+/// (selector, latency, traffic) goes through the core's Clash API on
+/// both platforms.
 abstract class ProxyCore {
   Stream<CoreState> get stateStream;
   CoreState get state;
-  Future<void> start(String configJson);
+
+  /// Clash API port of the current/last start (Windows may probe a
+  /// fallback when the default is taken).
+  int get clashPort;
+
+  /// Human label of the active transport for the UI, e.g. 'TUN' or
+  /// '系统代理'; null when stopped/not applicable.
+  String? get transportLabel;
+
+  /// Platform permission gate before connecting (Android VPN consent;
+  /// Windows always true — elevation is handled inside [start] with a
+  /// system-proxy fallback).
+  Future<bool> prepare();
+
+  /// Start the core. [buildConfig] is called with the settled
+  /// [StartPlan] (possibly more than once on Windows: TUN attempt, then
+  /// system-proxy fallback if UAC is declined). [clashSecret] is the
+  /// secret baked into the config; Windows uses it to probe readiness.
+  Future<void> start(ConfigBuilder buildConfig, {required String clashSecret});
+
+  /// Clean up leftovers from a previous crashed session (Windows:
+  /// restore a system proxy we still own, stop a leftover core).
+  /// Android: no-op (VpnService state is owned by the OS).
+  Future<void> recoverStaleState();
   Future<void> stop();
+
+  /// Directory holding the bundled geoip-cn/geosite-cn rule-sets
+  /// (extracted from assets on first use); null when unavailable.
+  Future<String?> ruleSetDir();
+
+  /// File the core writes its log to (passed as config log.output).
+  Future<String?> logFilePath();
+
+  /// Recent sanitized core logs, safe to copy/share.
+  Future<String> fetchLogs();
+  Future<void> clearLogs();
+
+  /// Last start/runtime error, sanitized; null when none.
+  Future<String?> lastError();
 }
 
 /// Android implementation: talks to Kotlin VpnService + libbox over a
@@ -53,6 +107,10 @@ class AndroidCore implements ProxyCore {
   Stream<CoreState> get stateStream => _controller.stream;
   @override
   CoreState get state => _state;
+  @override
+  int get clashPort => SingBoxConfig.clashApiPort;
+  @override
+  String? get transportLabel => _state == CoreState.running ? 'TUN' : null;
 
   Future<void> refreshState() async {
     try {
@@ -68,19 +126,29 @@ class AndroidCore implements ProxyCore {
   }
 
   /// Returns true when VPN permission is granted (may show system dialog).
-  Future<bool> prepareVpn() async =>
+  @override
+  Future<bool> prepare() async =>
       await _method.invokeMethod<bool>('prepareVpn') ?? false;
 
   @override
-  Future<void> start(String configJson) async {
+  Future<void> start(
+    ConfigBuilder buildConfig, {
+    required String clashSecret,
+  }) async {
     _set(CoreState.starting);
     try {
+      final configJson = buildConfig(
+        const StartPlan(inbound: InboundKind.androidTun),
+      );
       await _method.invokeMethod('start', {'config': configJson});
     } on PlatformException catch (e) {
       _set(CoreState.error);
       throw CoreException(e.message ?? '启动失败');
     }
   }
+
+  @override
+  Future<void> recoverStaleState() async {}
 
   @override
   Future<void> stop() async {
@@ -93,6 +161,7 @@ class AndroidCore implements ProxyCore {
 
   /// Directory (app-private) where bundled rule-sets were extracted by
   /// the platform layer; null when unavailable.
+  @override
   Future<String?> ruleSetDir() async {
     try {
       return await _method.invokeMethod<String>('ruleSetDir');
@@ -101,6 +170,7 @@ class AndroidCore implements ProxyCore {
     }
   }
 
+  @override
   Future<String?> logFilePath() async {
     try {
       return await _method.invokeMethod<String>('logFilePath');
@@ -110,6 +180,7 @@ class AndroidCore implements ProxyCore {
   }
 
   /// Recent sanitized core logs (native + sing-box), safe to copy/share.
+  @override
   Future<String> fetchLogs() async {
     try {
       final raw = await _method.invokeMethod<String>('logs') ?? '';
@@ -119,12 +190,14 @@ class AndroidCore implements ProxyCore {
     }
   }
 
+  @override
   Future<void> clearLogs() async {
     try {
       await _method.invokeMethod('clearLogs');
     } catch (_) {}
   }
 
+  @override
   Future<String?> lastError() async {
     try {
       final e = await _method.invokeMethod<String>('lastError');
@@ -186,16 +259,16 @@ class CoreException implements Exception {
 /// traffic totals). Works against sing-box on Android and Windows.
 class ClashApi {
   final String secret;
+  final int port;
   final http.Client _client = http.Client();
-  ClashApi(this.secret);
+  ClashApi(this.secret, {this.port = SingBoxConfig.clashApiPort});
 
   static String newSecret() {
     final r = Random.secure();
     return List.generate(24, (_) => r.nextInt(16).toRadixString(16)).join();
   }
 
-  Uri _uri(String path) =>
-      Uri.parse('http://127.0.0.1:${SingBoxConfig.clashApiPort}$path');
+  Uri _uri(String path) => Uri.parse('http://127.0.0.1:$port$path');
 
   Map<String, String> get _headers => {
     'Authorization': 'Bearer $secret',

@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.portal02" "\0"
-            VALUE "FileDescription", "cloud" "\0"
+            VALUE "CompanyName", "02 Cloud" "\0"
+            VALUE "FileDescription", "02 云" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "cloud" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.portal02. All rights reserved." "\0"
-            VALUE "OriginalFilename", "cloud.exe" "\0"
-            VALUE "ProductName", "cloud" "\0"
+            VALUE "InternalName", "02Cloud" "\0"
+            VALUE "LegalCopyright", "GPL-3.0. Core: sing-box (GPL-3.0)." "\0"
+            VALUE "OriginalFilename", "02Cloud.exe" "\0"
+            VALUE "ProductName", "02 云" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

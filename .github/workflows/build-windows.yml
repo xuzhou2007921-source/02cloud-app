@@ -1,17 +1,20 @@
 name: Build Windows
 
-# Phase 2: Windows build of the from-scratch 02 云 app.
-# Shell = Flutter (shared with Android); core = official sing-box
-# windows-amd64 binary run as a subprocess with wintun TUN (admin
-# elevation) and system-proxy fallback. See docs/windows-plan.md.
+# Windows build of the from-scratch 02 云 app: Flutter shell (shared
+# with Android) + official sing-box windows-amd64 core subprocess
+# (wintun TUN with UAC elevation, system-proxy fallback).
+# See docs/windows-plan.md.
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
 
 env:
-  # Pin: keep in sync with libbox version used on Android.
+  # Pin: keep in sync with the libbox version used on Android.
   SING_BOX_VERSION: "1.14.12"
+  # SHA-256 of sing-box-1.14.12-windows-amd64.zip from the official
+  # GitHub release asset digest (verified 2026-12-29).
+  SING_BOX_SHA256: "9ac21f14aa2b5e7c9f93109959403fcdbce16932af774e134c34f0ee0da89a47"
   FLUTTER_VERSION: "3.50.3"
 
 jobs:
@@ -23,33 +26,107 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
-      - name: Fetch sing-box core (official release)
+
+      - name: Read app version from pubspec
+        id: version
+        shell: pwsh
+        run: |
+          $line = Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)' |
+            Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "App version: $version"
+
+      - name: Analyze and test
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Fetch sing-box core (official release, checksum pinned)
         shell: pwsh
         run: |
           $v = $env:SING_BOX_VERSION
           $url = "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-windows-amd64.zip"
           Invoke-WebRequest $url -OutFile sing-box.zip
+          $hash = (Get-FileHash sing-box.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:SING_BOX_SHA256) {
+            throw "sing-box zip SHA256 mismatch: $hash != $env:SING_BOX_SHA256"
+          }
           Expand-Archive sing-box.zip -DestinationPath core-tmp
           New-Item -ItemType Directory -Force windows/core | Out-Null
           Copy-Item "core-tmp/sing-box-$v-windows-amd64/sing-box.exe" windows/core/
           Copy-Item "core-tmp/sing-box-$v-windows-amd64/libcronet.dll" windows/core/ -ErrorAction SilentlyContinue
-      - name: Build
-        run: |
-          flutter pub get
-          flutter build windows --release
-      - name: Package portable zip
+          Copy-Item "core-tmp/sing-box-$v-windows-amd64/wintun.dll" windows/core/ -ErrorAction SilentlyContinue
+          Get-ChildItem windows/core
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Assemble release directory
         shell: pwsh
         run: |
           $out = "build/windows/x64/runner/Release"
           Copy-Item windows/core/sing-box.exe $out/
           Copy-Item windows/core/libcronet.dll $out/ -ErrorAction SilentlyContinue
-          Compress-Archive -Path "$out/*" -DestinationPath 02Cloud-windows-amd64-portable.zip
-          Get-FileHash 02Cloud-windows-amd64-portable.zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  02Cloud-windows-amd64-portable.zip" } |
-            Out-File -Encoding ascii SHA256SUMS
+          Copy-Item windows/core/wintun.dll $out/ -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$out/rules" | Out-Null
+          Copy-Item assets/rules/geoip-cn.srs "$out/rules/"
+          Copy-Item assets/rules/geosite-cn.srs "$out/rules/"
+          Copy-Item LICENSE $out/
+          Copy-Item LICENSE-sing-box.txt $out/
+          Get-ChildItem -Recurse $out | Select-Object FullName, Length
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $out = "build/windows/x64/runner/Release"
+          Compress-Archive -Path "$out/*" `
+            -DestinationPath "02Cloud-$version-windows-amd64-portable.zip"
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+          # ChineseSimplified.isl ships with Inno Setup 6; if this
+          # runner image lacks it, fall back to English-only.
+          $lang = "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
+          if (-not (Test-Path $lang)) {
+            (Get-Content installer/02cloud.iss) |
+              Where-Object { $_ -notmatch 'chinesesimplified' } |
+              Set-Content installer/02cloud.iss
+          }
+          $release = (Resolve-Path "build/windows/x64/runner/Release").Path
+          & $iscc "/DMyAppVersion=$version" "/DSourceDir=$release" installer/02cloud.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Copy-Item "installer/Output/02Cloud-$version-windows-amd64-setup.exe" .
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $files = @(
+            "02Cloud-$version-windows-amd64-setup.exe",
+            "02Cloud-$version-windows-amd64-portable.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$hash  $f"
+          }
+          $lines | Out-File -Encoding ascii SHA256SUMS
+          Get-Content SHA256SUMS
+
       - uses: actions/upload-artifact@v4
         with:
-          name: 02cloud-windows
+          name: 02Cloud-${{ steps.version.outputs.version }}-windows-amd64
           path: |
-            02Cloud-windows-amd64-portable.zip
+            02Cloud-*-windows-amd64-setup.exe
+            02Cloud-*-windows-amd64-portable.zip
             SHA256SUMS
+          if-no-files-found: error

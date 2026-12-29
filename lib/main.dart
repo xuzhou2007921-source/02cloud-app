@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,8 +9,13 @@ import 'src/app_state.dart';
 import 'src/core.dart';
 import 'src/models.dart';
 import 'src/portal_api.dart';
+import 'src/windows_platform.dart';
 
-const appVersion = '2.0.1';
+const appVersion = '2.0.2';
+
+/// Desktop layout (side rail + centered column) applies on Windows
+/// wide windows only; Android keeps the phone UI at every size.
+bool get _isWindows => Platform.isWindows;
 
 const _gradient = LinearGradient(
   colors: [Color(0xFF3D7BFF), Color(0xFF7B5CFF)],
@@ -23,7 +29,9 @@ const _red = Color(0xFFEF4444);
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  if (!_isWindows) {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   runApp(const CloudApp());
 }
 
@@ -56,11 +64,44 @@ class CloudApp extends StatefulWidget {
 
 class _CloudAppState extends State<CloudApp> {
   final state = AppState();
+  final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+  StreamSubscription<String>? _traySub;
 
   @override
   void initState() {
     super.initState();
     state.init();
+    if (_isWindows) {
+      _traySub = WindowsPlatform.instance.trayActions.listen((action) async {
+        switch (action) {
+          case 'connect':
+            if (!state.loggedIn) {
+              await WindowsPlatform.instance.showWindow();
+              break;
+            }
+            try {
+              await state.connect();
+            } on CoreException catch (e) {
+              _messengerKey.currentState?.showSnackBar(
+                SnackBar(content: Text(e.message)),
+              );
+            } catch (_) {}
+          case 'disconnect':
+            await state.disconnect();
+          case 'quit':
+            // Real quit: disconnect first (stops core, restores the
+            // system proxy), then let the runner close the app.
+            await state.disconnect();
+            await WindowsPlatform.instance.exitApp();
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _traySub?.cancel();
+    super.dispose();
   }
 
   ThemeData _theme(Brightness b) {
@@ -156,6 +197,7 @@ class _CloudAppState extends State<CloudApp> {
         };
         return MaterialApp(
           title: '02 云',
+          scaffoldMessengerKey: _messengerKey,
           debugShowCheckedModeBanner: false,
           theme: _theme(Brightness.light),
           darkTheme: _theme(Brightness.dark),
@@ -387,6 +429,8 @@ class _LoginPageState extends State<LoginPage> {
       await widget.state.login(_user.text, _pass.text);
     } on PortalException catch (e) {
       if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
     }
   }
 
@@ -405,171 +449,194 @@ class _LoginPageState extends State<LoginPage> {
               28,
               28 + MediaQuery.viewInsetsOf(context).bottom,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _FadeIn(
-                  child: Center(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        boxShadow: [
-                          BoxShadow(
-                            color: _accent.withValues(alpha: .25),
-                            blurRadius: 28,
-                            offset: const Offset(0, 10),
+            child: _DesktopCenter(
+              maxWidth: 420,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _FadeIn(
+                    child: Center(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: _accent.withValues(alpha: .25),
+                              blurRadius: 28,
+                              offset: const Offset(0, 10),
+                            ),
+                          ],
+                        ),
+                        child: ClipOval(
+                          child: Image.asset(
+                            'assets/logo.png',
+                            width: 88,
+                            height: 88,
+                            fit: BoxFit.cover,
                           ),
-                        ],
-                      ),
-                      child: ClipOval(
-                        child: Image.asset(
-                          'assets/logo.png',
-                          width: 88,
-                          height: 88,
-                          fit: BoxFit.cover,
                         ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 18),
-                const _FadeIn(
-                  index: 1,
-                  child: Text(
-                    '02 云',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 34,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: .5,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                _FadeIn(
-                  index: 2,
-                  child: Text(
-                    '登录账号，自动导入订阅',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: _muted(context), fontSize: 14.5),
-                  ),
-                ),
-                const SizedBox(height: 38),
-                _FadeIn(
-                  index: 3,
-                  child: TextField(
-                    controller: _user,
-                    autocorrect: false,
-                    autofillHints: const [AutofillHints.username],
-                    textInputAction: TextInputAction.next,
-                    style: const TextStyle(fontSize: 16),
-                    decoration: const InputDecoration(
-                      hintText: '用户名',
-                      prefixIcon: Icon(Icons.person_outline, size: 21),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 13),
-                _FadeIn(
-                  index: 4,
-                  child: TextField(
-                    controller: _pass,
-                    obscureText: !_showPass,
-                    autofillHints: const [AutofillHints.password],
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _login(),
-                    style: const TextStyle(fontSize: 16),
-                    decoration: InputDecoration(
-                      hintText: '密码',
-                      prefixIcon: const Icon(Icons.lock_outline, size: 21),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _showPass
-                              ? Icons.visibility_off_outlined
-                              : Icons.visibility_outlined,
-                          size: 21,
-                        ),
-                        onPressed: () => setState(() => _showPass = !_showPass),
+                  const SizedBox(height: 18),
+                  const _FadeIn(
+                    index: 1,
+                    child: Text(
+                      '02 云',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 34,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: .5,
                       ),
                     ),
                   ),
-                ),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOut,
-                  child: error == null
-                      ? const SizedBox.shrink()
-                      : Padding(
-                          padding: const EdgeInsets.only(top: 14),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 11,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _red.withValues(
-                                alpha: _isDark(context) ? .16 : .09,
+                  const SizedBox(height: 6),
+                  _FadeIn(
+                    index: 2,
+                    child: Text(
+                      '登录账号，自动导入订阅',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: _muted(context), fontSize: 14.5),
+                    ),
+                  ),
+                  const SizedBox(height: 38),
+                  _FadeIn(
+                    index: 3,
+                    child: TextField(
+                      controller: _user,
+                      autocorrect: false,
+                      autofillHints: const [AutofillHints.username],
+                      textInputAction: TextInputAction.next,
+                      style: const TextStyle(fontSize: 16),
+                      decoration: const InputDecoration(
+                        hintText: '用户名',
+                        prefixIcon: Icon(Icons.person_outline, size: 21),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 13),
+                  _FadeIn(
+                    index: 4,
+                    child: TextField(
+                      controller: _pass,
+                      obscureText: !_showPass,
+                      autofillHints: const [AutofillHints.password],
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _login(),
+                      style: const TextStyle(fontSize: 16),
+                      decoration: InputDecoration(
+                        hintText: '密码',
+                        prefixIcon: const Icon(Icons.lock_outline, size: 21),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _showPass
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 21,
+                          ),
+                          onPressed: () =>
+                              setState(() => _showPass = !_showPass),
+                        ),
+                      ),
+                    ),
+                  ),
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: error == null
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(top: 14),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 11,
                               ),
-                              borderRadius: BorderRadius.circular(13),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(
-                                  Icons.error_outline,
-                                  size: 18,
-                                  color: _red,
+                              decoration: BoxDecoration(
+                                color: _red.withValues(
+                                  alpha: _isDark(context) ? .16 : .09,
                                 ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    error,
-                                    style: const TextStyle(
-                                      color: _red,
-                                      fontSize: 13.5,
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.error_outline,
+                                    size: 18,
+                                    color: _red,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      error,
+                                      style: const TextStyle(
+                                        color: _red,
+                                        fontSize: 13.5,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
-                        ),
-                ),
-                const SizedBox(height: 22),
-                _FadeIn(
-                  index: 5,
-                  child: GradientButton(
-                    label: s.busy ? '登录中…' : '登录',
-                    loading: s.busy,
-                    onPressed: s.busy ? null : _login,
                   ),
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      '还没有账号？',
-                      style: TextStyle(color: _muted(context), fontSize: 14),
+                  const SizedBox(height: 22),
+                  _FadeIn(
+                    index: 5,
+                    child: GradientButton(
+                      label: s.busy ? '登录中…' : '登录',
+                      loading: s.busy,
+                      onPressed: s.busy ? null : _login,
                     ),
-                    TextButton(
-                      onPressed: () => launchUrl(
-                        Uri.parse('https://02yun.top'),
-                        mode: LaunchMode.externalApplication,
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '还没有账号？',
+                        style: TextStyle(color: _muted(context), fontSize: 14),
                       ),
-                      child: const Text(
-                        '使用邀请码注册',
-                        style: TextStyle(
-                          color: _accent,
-                          fontWeight: FontWeight.w600,
+                      TextButton(
+                        onPressed: () => launchUrl(
+                          Uri.parse('https://02yun.top'),
+                          mode: LaunchMode.externalApplication,
+                        ),
+                        child: const Text(
+                          '使用邀请码注册',
+                          style: TextStyle(
+                            color: _accent,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// On Windows, centers [child] in a max-width column so wide windows
+/// don't stretch the phone layout; a pass-through elsewhere.
+class _DesktopCenter extends StatelessWidget {
+  final double maxWidth;
+  final Widget child;
+  const _DesktopCenter({required this.maxWidth, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_isWindows) return child;
+    return Center(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: child,
       ),
     );
   }
@@ -660,34 +727,213 @@ class _HomeShellState extends State<HomeShell> {
       _NodesTab(state: s),
       _MeTab(state: s),
     ];
+    final pageStack = Stack(
+      children: [
+        for (var i = 0; i < pages.length; i++)
+          AnimatedOpacity(
+            opacity: _tab == i ? 1 : 0,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            child: IgnorePointer(
+              ignoring: _tab != i,
+              child: AnimatedSlide(
+                offset: _tab == i ? Offset.zero : const Offset(0, .012),
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOut,
+                child: pages[i],
+              ),
+            ),
+          ),
+      ],
+    );
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: _overlayStyle(context),
-      child: Scaffold(
-        body: SafeArea(
-          bottom: false,
-          child: Stack(
-            children: [
-              for (var i = 0; i < pages.length; i++)
-                AnimatedOpacity(
-                  opacity: _tab == i ? 1 : 0,
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOut,
-                  child: IgnorePointer(
-                    ignoring: _tab != i,
-                    child: AnimatedSlide(
-                      offset: _tab == i ? Offset.zero : const Offset(0, .012),
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOut,
-                      child: pages[i],
-                    ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // Desktop: side rail + centered max-width content column.
+          final desktop = _isWindows && constraints.maxWidth >= 900;
+          return Scaffold(
+            body: SafeArea(
+              bottom: false,
+              child: desktop
+                  ? Row(
+                      children: [
+                        _SideRail(
+                          state: s,
+                          index: _tab,
+                          onChanged: (i) => setState(() => _tab = i),
+                        ),
+                        Expanded(
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 780),
+                              child: pageStack,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : pageStack,
+            ),
+            bottomNavigationBar: desktop
+                ? null
+                : _BottomBar(
+                    index: _tab,
+                    onChanged: (i) => setState(() => _tab = i),
                   ),
-                ),
-            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Desktop side rail (Windows wide windows): brand, the same three
+/// destinations as the bottom bar, connection state + version footer.
+class _SideRail extends StatelessWidget {
+  final AppState state;
+  final int index;
+  final ValueChanged<int> onChanged;
+  const _SideRail({
+    required this.state,
+    required this.index,
+    required this.onChanged,
+  });
+
+  static const _items = [
+    (Icons.home_outlined, Icons.home, '首页'),
+    (Icons.hub_outlined, Icons.hub, '节点'),
+    (Icons.person_outline, Icons.person, '我的'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _isDark(context);
+    final s = state;
+    return Container(
+      width: 216,
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF171722) : Colors.white,
+        border: Border(
+          right: BorderSide(
+            color: dark
+                ? Colors.white.withValues(alpha: .07)
+                : Colors.black.withValues(alpha: .055),
+            width: .7,
           ),
         ),
-        bottomNavigationBar: _BottomBar(
-          index: _tab,
-          onChanged: (i) => setState(() => _tab = i),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 22, 16, 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              ClipOval(
+                child: Image.asset(
+                  'assets/logo.png',
+                  width: 38,
+                  height: 38,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(width: 11),
+              const Text(
+                '02 云',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+            ],
+          ),
+          const SizedBox(height: 30),
+          for (var i = 0; i < _items.length; i++) ...[
+            _SideRailItem(
+              icon: _items[i].$1,
+              selectedIcon: _items[i].$2,
+              label: _items[i].$3,
+              selected: index == i,
+              onTap: () => onChanged(i),
+            ),
+            const SizedBox(height: 6),
+          ],
+          const Spacer(),
+          Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: s.connected ? _green : _muted(context),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.connected
+                      ? '已连接${s.transportLabel == null ? '' : ' · ${s.transportLabel}'}'
+                      : '未连接',
+                  style: TextStyle(color: _muted(context), fontSize: 12.5),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '版本 $appVersion',
+            style: TextStyle(
+              color: _muted(context).withValues(alpha: .75),
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SideRailItem extends StatelessWidget {
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  const _SideRailItem({
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _isDark(context);
+    final color = selected ? _accent : _muted(context);
+    return Material(
+      color: selected
+          ? _accent.withValues(alpha: dark ? .22 : .12)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
+            children: [
+              Icon(selected ? selectedIcon : icon, size: 21, color: color),
+              const SizedBox(width: 12),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? _accent : null,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -920,7 +1166,9 @@ class _HomeTab extends StatelessWidget {
             duration: const Duration(milliseconds: 240),
             child: Text(
               switch (s.coreState) {
-                CoreState.running => '已连接 · ${s.currentNodeLabel}',
+                CoreState.running =>
+                  '已连接 · ${s.currentNodeLabel}'
+                      '${_isWindows && s.transportLabel != null ? ' · ${s.transportLabel}' : ''}',
                 CoreState.starting => '连接中…',
                 CoreState.stopping => '断开中…',
                 CoreState.error => '连接失败，点按重试',
@@ -1869,6 +2117,72 @@ class _MeTab extends StatelessWidget {
     _ => '跟随系统',
   };
 
+  String _winModeLabel(String m) => switch (m) {
+    'tun' => 'TUN',
+    'proxy' => '系统代理',
+    _ => '自动',
+  };
+
+  String _winModeSubtitle(String m) => switch (m) {
+    'tun' => '全局接管，需要管理员权限',
+    'proxy' => '无需管理员权限，覆盖浏览器等应用',
+    _ => '优先 TUN，取消授权时自动改用系统代理',
+  };
+
+  Future<void> _pickWinMode(BuildContext context, AppState s) async {
+    const options = [
+      ('auto', '自动', Icons.auto_mode_outlined),
+      ('tun', 'TUN', Icons.settings_ethernet_outlined),
+      ('proxy', '系统代理', Icons.language),
+    ];
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '连接模式',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              for (final (value, label, icon) in options)
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  leading: _TintIcon(icon),
+                  title: Text(label),
+                  subtitle: Text(_winModeSubtitle(value)),
+                  trailing: s.storage.winConnectMode == value
+                      ? const Icon(Icons.check, color: _accent)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  onTap: () => Navigator.pop(c, value),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null && picked != s.storage.winConnectMode) {
+      await s.storage.setWinConnectMode(picked);
+      s.poke();
+      if (s.connected) {
+        // Apply immediately, like route-mode switching.
+        await s.disconnect();
+        try {
+          await s.connect();
+        } on CoreException catch (e) {
+          if (context.mounted) _snack(context, e.message);
+        }
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = state;
@@ -2033,6 +2347,67 @@ class _MeTab extends StatelessWidget {
             ),
           ),
         ),
+        if (_isWindows) ...[
+          const SizedBox(height: 13),
+          _FadeIn(
+            index: 1,
+            child: _Card(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Column(
+                children: [
+                  _SettingRow(
+                    icon: Icons.settings_ethernet_outlined,
+                    title: '连接模式',
+                    subtitle: _winModeSubtitle(s.storage.winConnectMode),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _winModeLabel(s.storage.winConnectMode),
+                          style: TextStyle(
+                            color: _muted(context),
+                            fontSize: 14,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.chevron_right,
+                          size: 19,
+                          color: _muted(context).withValues(alpha: .7),
+                        ),
+                      ],
+                    ),
+                    onTap: () => _pickWinMode(context, s),
+                  ),
+                  const Divider(indent: 51),
+                  _SettingRow(
+                    icon: Icons.rocket_launch_outlined,
+                    title: '开机自启',
+                    subtitle: '登录 Windows 后自动启动并最小化到托盘',
+                    trailing: Switch(
+                      value: s.autostart,
+                      onChanged: (v) => s.setAutostart(v),
+                    ),
+                  ),
+                  const Divider(indent: 51),
+                  _SettingRow(
+                    icon: Icons.minimize_outlined,
+                    title: '关闭窗口最小化到托盘',
+                    subtitle: '从托盘菜单「退出」才会真正退出',
+                    trailing: Switch(
+                      value: s.storage.closeToTray,
+                      onChanged: (v) async {
+                        await s.storage.setCloseToTray(v);
+                        await WindowsPlatform.instance.setCloseToTray(v);
+                        s.poke();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 13),
         _FadeIn(
           index: 1,

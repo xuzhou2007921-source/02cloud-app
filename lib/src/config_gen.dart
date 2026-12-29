@@ -2,6 +2,19 @@ import 'dart:convert';
 
 import 'models.dart';
 
+/// Which inbound the generated config carries.
+///
+/// - [androidTun]: TUN inbound; libbox receives the fd from VpnService,
+///   per-app include/exclude packages and the platform http_proxy block
+///   apply. This is the historical default — output must stay identical.
+/// - [windowsTun]: TUN inbound; sing-box creates the wintun adapter and
+///   routes itself (needs administrator elevation). No platform block,
+///   no package lists.
+/// - [windowsProxy]: no TUN; a `mixed` (HTTP+SOCKS) inbound on
+///   127.0.0.1 that the app points the WinINET system proxy at. No
+///   elevation needed; fallback when the user declines UAC.
+enum InboundKind { androidTun, windowsTun, windowsProxy }
+
 /// Generates a sing-box configuration JSON from portal nodes.
 ///
 /// Pure function (no I/O) so it is unit-testable and shared verbatim by
@@ -23,6 +36,9 @@ class SingBoxConfig {
   static const selectorTag = 'proxy';
   static const autoTag = 'auto';
   static const clashApiPort = 19090;
+
+  /// Default local port for the Windows system-proxy (mixed) inbound.
+  static const mixedPort = 7890;
 
   static bool _truthy(String? v) =>
       v != null && ['1', 'true', 'yes'].contains(v.trim().toLowerCase());
@@ -83,8 +99,12 @@ class SingBoxConfig {
   /// [ruleSetDir] — directory holding bundled geoip-cn.srs / geosite-cn.srs
   /// (extracted from app assets on first run). When null, CN rule-sets are
   /// omitted (never downloaded at core start).
-  /// [perAppMode]/[perAppPackages] — Android per-app proxy (include list);
-  /// empty = all apps.
+  /// [includePackages]/[excludePackages] — Android per-app proxy lists;
+  /// empty = all apps. Ignored for Windows inbound kinds.
+  /// [inbound] — see [InboundKind]; defaults to the Android TUN inbound
+  /// so existing Android output is unchanged.
+  /// [mixedPort] — listen port for [InboundKind.windowsProxy].
+  /// [clashPort] — Clash API port (Windows probes for a free one).
   static Map<String, dynamic> build({
     required List<PortalNode> nodes,
     required RouteMode mode,
@@ -94,6 +114,9 @@ class SingBoxConfig {
     List<String> includePackages = const [],
     List<String> excludePackages = const [],
     bool ipv6 = true,
+    InboundKind inbound = InboundKind.androidTun,
+    int mixedPort = SingBoxConfig.mixedPort,
+    int clashPort = clashApiPort,
   }) {
     if (nodes.isEmpty) {
       throw ArgumentError('no nodes');
@@ -149,11 +172,7 @@ class SingBoxConfig {
     ];
 
     return {
-      'log': {
-        'level': 'info',
-        'timestamp': true,
-        'output': ?logPath,
-      },
+      'log': {'level': 'info', 'timestamp': true, 'output': ?logPath},
       'dns': {
         'servers': dnsServers,
         'rules': dnsRules,
@@ -161,20 +180,39 @@ class SingBoxConfig {
         'strategy': ipv6 ? 'prefer_ipv4' : 'ipv4_only',
       },
       'inbounds': [
-        {
-          'type': 'tun',
-          'tag': 'tun-in',
-          'address': ['172.19.0.1/30', if (ipv6) 'fdfe:dcba:9876::1/126'],
-          'mtu': 9000,
-          'auto_route': true,
-          'strict_route': true,
-          'stack': 'mixed',
-          if (includePackages.isNotEmpty) 'include_package': includePackages,
-          if (excludePackages.isNotEmpty) 'exclude_package': excludePackages,
-          'platform': {
-            'http_proxy': {'enabled': false},
+        if (inbound == InboundKind.windowsProxy)
+          {
+            'type': 'mixed',
+            'tag': 'mixed-in',
+            'listen': '127.0.0.1',
+            'listen_port': mixedPort,
+            // The app sets/restores the WinINET system proxy itself so
+            // it can restore the user's previous values exactly, even
+            // after a crash (see WindowsCore).
+            'set_system_proxy': false,
+          }
+        else
+          {
+            'type': 'tun',
+            'tag': 'tun-in',
+            'address': ['172.19.0.1/30', if (ipv6) 'fdfe:dcba:9876::1/126'],
+            'mtu': 9000,
+            'auto_route': true,
+            // strict_route installs WFP firewall rules on Windows so
+            // traffic cannot leak around the tunnel; needs the same
+            // elevation TUN creation already requires.
+            'strict_route': true,
+            'stack': 'mixed',
+            if (inbound == InboundKind.androidTun) ...{
+              if (includePackages.isNotEmpty)
+                'include_package': includePackages,
+              if (excludePackages.isNotEmpty)
+                'exclude_package': excludePackages,
+              'platform': {
+                'http_proxy': {'enabled': false},
+              },
+            },
           },
-        },
       ],
       'outbounds': [
         {
@@ -208,7 +246,7 @@ class SingBoxConfig {
       },
       'experimental': {
         'clash_api': {
-          'external_controller': '127.0.0.1:$clashApiPort',
+          'external_controller': '127.0.0.1:$clashPort',
           'secret': clashSecret,
         },
         'cache_file': {'enabled': true},
@@ -225,6 +263,9 @@ class SingBoxConfig {
     List<String> includePackages = const [],
     List<String> excludePackages = const [],
     bool ipv6 = true,
+    InboundKind inbound = InboundKind.androidTun,
+    int mixedPort = SingBoxConfig.mixedPort,
+    int clashPort = clashApiPort,
   }) => jsonEncode(
     build(
       nodes: nodes,
@@ -235,6 +276,9 @@ class SingBoxConfig {
       includePackages: includePackages,
       excludePackages: excludePackages,
       ipv6: ipv6,
+      inbound: inbound,
+      mixedPort: mixedPort,
+      clashPort: clashPort,
     ),
   );
 }

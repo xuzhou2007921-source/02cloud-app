@@ -1,14 +1,15 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models.dart';
 
-/// Persists login token (encrypted at rest on Android via Keystore
-/// AES-GCM through a platform channel; plaintext prefs fallback on
-/// Windows until DPAPI lands in phase 2), cached nodes/me for offline
-/// start, and user settings. Password is never stored.
+/// Persists login token (encrypted at rest: Android Keystore AES-GCM,
+/// Windows DPAPI — both behind the same `com.portal02.cloud/secure`
+/// platform channel), cached nodes/me for offline start, and user
+/// settings. Password is never stored.
 class Storage {
   static const _secure = MethodChannel('com.portal02.cloud/secure');
   late final SharedPreferences _prefs;
@@ -33,6 +34,11 @@ class Storage {
 
   Future<void> saveToken(String token, int expiresAt, String username) async {
     final enc = await _encrypt(token);
+    if (enc == null && Platform.isWindows) {
+      // DPAPI channel is built into the Windows runner; if it ever
+      // fails, refuse to downgrade the token to plaintext.
+      throw StateError('令牌加密存储失败（DPAPI），请重试');
+    }
     if (enc != null) {
       await _prefs.setString('token_enc', enc);
       await _prefs.remove('token_plain');
@@ -110,4 +116,14 @@ class Storage {
       _prefs.getStringList('per_app_packages') ?? const [];
   Future<void> setPerAppPackages(List<String> v) =>
       _prefs.setStringList('per_app_packages', v);
+
+  /// Windows connect mode: 'auto' (TUN, fall back to system proxy when
+  /// UAC is declined) | 'tun' | 'proxy'.
+  String get winConnectMode => _prefs.getString('win_connect_mode') ?? 'auto';
+  Future<void> setWinConnectMode(String v) =>
+      _prefs.setString('win_connect_mode', v);
+
+  /// Windows: close button minimizes to tray instead of quitting.
+  bool get closeToTray => _prefs.getBool('close_to_tray') ?? true;
+  Future<void> setCloseToTray(bool v) => _prefs.setBool('close_to_tray', v);
 }

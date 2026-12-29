@@ -3,9 +3,11 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "platform_channel.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             bool start_hidden)
+    : project_(project), start_hidden_(start_hidden) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -25,10 +27,14 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  platform_channel::Register(flutter_controller_->engine()->messenger(),
+                             GetHandle());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!start_hidden_) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -40,6 +46,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  platform_channel::Shutdown();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +58,25 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Platform layer first: tray callback/menu, close-to-tray, session
+  // end, guarded proxy restore on destroy.
+  LRESULT platform_result = 0;
+  if (platform_channel::HandleMessage(hwnd, message, wparam, lparam,
+                                      &platform_result)) {
+    return platform_result;
+  }
+
+  // Minimum window size (logical px, DPI-scaled) so the desktop layout
+  // never collapses into a stretched phone UI.
+  if (message == WM_GETMINMAXINFO) {
+    UINT dpi = ::GetDpiForWindow(hwnd);
+    double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+    auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+    info->ptMinTrackSize.x = static_cast<LONG>(860 * scale);
+    info->ptMinTrackSize.y = static_cast<LONG>(560 * scale);
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
