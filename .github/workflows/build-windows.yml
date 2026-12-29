@@ -91,9 +91,6 @@ jobs:
           Copy-Item windows/core/sing-box.exe $out/
           Copy-Item windows/core/libcronet.dll $out/ -ErrorAction SilentlyContinue
           Copy-Item windows/core/wintun.dll $out/ -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force "$out/rules" | Out-Null
-          Copy-Item assets/rules/geoip-cn.srs "$out/rules/"
-          Copy-Item assets/rules/geosite-cn.srs "$out/rules/"
           Copy-Item LICENSE $out/
           Copy-Item LICENSE-sing-box.txt $out/
           Get-ChildItem -Recurse $out | Select-Object FullName, Length

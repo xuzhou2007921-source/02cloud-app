@@ -72,8 +72,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 opts.tempPath = ctx.cacheDir.absolutePath
                 opts.fixAndroidStack = true
                 opts.logMaxLines = 3000L
-                opts.appVersion = "2.0.1"
-                opts.appMarketingVersion = "2.0.1"
+                opts.appVersion = "2.0.3"
+                opts.appMarketingVersion = "2.0.3"
                 Libbox.setup(opts)
                 setupDone = true
                 CoreLog.init(ctx)
@@ -104,9 +104,13 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun onStartCommandInner(intent: Intent?): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCore()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                VpnState.set("stopping")
+                Thread({
+                    stopCore(clearConfig = true)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }, "core-stop").start()
+                return START_NOT_STICKY
             }
             else -> {
                 val config = intent?.getStringExtra(EXTRA_CONFIG)
@@ -181,20 +185,26 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    private fun stopCore() {
-        CoreLog.i("stopping core")
-        try {
-            commandServer?.closeService()
-        } catch (e: Exception) {
-            CoreLog.w("closeService: ${e.message}")
+    private fun stopCore(clearConfig: Boolean = false) {
+        synchronized(coreLock) {
+            CoreLog.i("stopping core")
+            try {
+                commandServer?.closeService()
+            } catch (e: Exception) {
+                CoreLog.w("closeService: ${e.message}")
+            }
+            try {
+                tunFd?.close()
+            } catch (_: Exception) {
+            }
+            tunFd = null
+            if (clearConfig) {
+                VpnState.clearConfig(this)
+            } else {
+                VpnState.setWasRunning(this, false)
+            }
+            if (VpnState.state != "error") VpnState.set("stopped")
         }
-        try {
-            tunFd?.close()
-        } catch (_: Exception) {
-        }
-        tunFd = null
-        VpnState.setWasRunning(this, false)
-        if (VpnState.state != "error") VpnState.set("stopped")
     }
 
     private fun buildNotification(): Notification {

@@ -161,13 +161,51 @@ void main() {
         'limit_ip': 3,
       },
       'usage': {'today': 1, 'yesterday': 2, 'last7_total': 3},
+      'warnings': [
+        {'type': 'expiry', 'level': 'warn', 'message': '账号将在 3 天后到期'},
+      ],
       'latest_client': {
         'android': {'version': '1.0.0'},
+        'windows': {'version': '2.0.3'},
       },
     });
     expect(me.traffic.remaining, 70);
     expect(me.traffic.expiry, isNull);
+    expect(me.traffic.isExpired, isFalse);
     expect(me.latestAndroidVersion, '1.0.0');
+    expect(me.latestWindowsVersion, '2.0.3');
+    expect(me.latestVersion(isWindows: true), '2.0.3');
+    expect(me.latestVersion(isWindows: false), '1.0.0');
+    expect(me.warnings.length, 1);
+    expect(me.warnings.first.level, 'warn');
     expect(fmtBytes(1536), '1.5 KB');
+
+    final expired = TrafficInfo.fromJson({
+      'up': 0,
+      'down': 0,
+      'used': 0,
+      'total': 100,
+      'expiry_time': DateTime.now()
+          .subtract(const Duration(days: 10))
+          .millisecondsSinceEpoch,
+      'enable': false,
+      'limit_ip': 3,
+    });
+    expect(expired.isExpired, isTrue);
+    expect(expired.daysLeft, 0);
+    expect(expired.enable, isFalse);
+  });
+
+  test('direct-dns uses HTTPS DoH to 223.5.5.5 for UDP-53-blocked networks', () {
+    final c = SingBoxConfig.build(
+      nodes: nodes,
+      mode: RouteMode.rule,
+      clashSecret: 'x',
+    );
+    final servers = ((c['dns'] as Map)['servers'] as List)
+        .cast<Map<String, dynamic>>();
+    final direct = servers.firstWhere((s) => s['tag'] == 'direct-dns');
+    expect(direct['type'], 'https');
+    expect(direct['server'], '223.5.5.5');
   });
 }

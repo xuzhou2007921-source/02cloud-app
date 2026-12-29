@@ -11,7 +11,7 @@ import 'src/models.dart';
 import 'src/portal_api.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.2';
+const appVersion = '2.0.3';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -23,9 +23,16 @@ const _gradient = LinearGradient(
   end: Alignment.bottomRight,
 );
 const _accent = Color(0xFF5B6CFF);
-const _green = Color(0xFF22C55E);
-const _amber = Color(0xFFF59E0B);
-const _red = Color(0xFFEF4444);
+const _greenDark = Color(0xFF22C55E);
+const _greenLight = Color(0xFF047857);
+const _amberDark = Color(0xFFF59E0B);
+const _amberLight = Color(0xFFB45309);
+const _redDark = Color(0xFFEF4444);
+const _redLight = Color(0xFFB91C1C);
+
+Color _greenOf(BuildContext c) => _isDark(c) ? _greenDark : _greenLight;
+Color _amberOf(BuildContext c) => _isDark(c) ? _amberDark : _amberLight;
+Color _redOf(BuildContext c) => _isDark(c) ? _redDark : _redLight;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -554,24 +561,24 @@ class _LoginPageState extends State<LoginPage> {
                                 vertical: 11,
                               ),
                               decoration: BoxDecoration(
-                                color: _red.withValues(
+                                color: _redOf(context).withValues(
                                   alpha: _isDark(context) ? .16 : .09,
                                 ),
                                 borderRadius: BorderRadius.circular(13),
                               ),
                               child: Row(
                                 children: [
-                                  const Icon(
+                                  Icon(
                                     Icons.error_outline,
                                     size: 18,
-                                    color: _red,
+                                    color: _redOf(context),
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
                                       error,
-                                      style: const TextStyle(
-                                        color: _red,
+                                      style: TextStyle(
+                                        color: _redOf(context),
                                         fontSize: 13.5,
                                       ),
                                     ),
@@ -730,17 +737,23 @@ class _HomeShellState extends State<HomeShell> {
     final pageStack = Stack(
       children: [
         for (var i = 0; i < pages.length; i++)
-          AnimatedOpacity(
-            opacity: _tab == i ? 1 : 0,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
-            child: IgnorePointer(
-              ignoring: _tab != i,
-              child: AnimatedSlide(
-                offset: _tab == i ? Offset.zero : const Offset(0, .012),
+          ExcludeFocus(
+            excluding: _tab != i,
+            child: ExcludeSemantics(
+              excluding: _tab != i,
+              child: AnimatedOpacity(
+                opacity: _tab == i ? 1 : 0,
                 duration: const Duration(milliseconds: 220),
                 curve: Curves.easeOut,
-                child: pages[i],
+                child: IgnorePointer(
+                  ignoring: _tab != i,
+                  child: AnimatedSlide(
+                    offset: _tab == i ? Offset.zero : const Offset(0, .012),
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: pages[i],
+                  ),
+                ),
               ),
             ),
           ),
@@ -863,7 +876,7 @@ class _SideRail extends StatelessWidget {
                 height: 8,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: s.connected ? _green : _muted(context),
+                  color: s.connected ? _greenOf(context) : _muted(context),
                 ),
               ),
               const SizedBox(width: 8),
@@ -1159,6 +1172,22 @@ class _HomeTab extends StatelessWidget {
             const SizedBox(height: 12),
             _AnnouncementStrip(state: s),
           ],
+          if (s.me != null && !s.me!.traffic.enable) ...[
+            const SizedBox(height: 12),
+            const _AccountAlertStrip(
+              message: '账号已停用，节点暂不可用，请联系管理员处理。',
+              severe: true,
+            ),
+          ],
+          if (s.me != null && s.me!.warnings.isNotEmpty) ...[
+            for (final w in s.me!.warnings) ...[
+              const SizedBox(height: 10),
+              _AccountAlertStrip(
+                message: w.message,
+                severe: w.level == 'critical' || w.level == 'danger',
+              ),
+            ],
+          ],
           const SizedBox(height: 30),
           Center(child: _PowerButton(state: s)),
           const SizedBox(height: 18),
@@ -1179,7 +1208,7 @@ class _HomeTab extends StatelessWidget {
               style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
-                color: s.coreState == CoreState.error ? _red : null,
+                color: s.coreState == CoreState.error ? _redOf(context) : null,
               ),
             ),
           ),
@@ -1198,7 +1227,7 @@ class _HomeTab extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
                 style: TextButton.styleFrom(
-                  foregroundColor: _red,
+                  foregroundColor: _redOf(context),
                   textStyle: const TextStyle(fontSize: 13),
                 ),
               ),
@@ -1355,10 +1384,10 @@ class _LatencyPill extends StatelessWidget {
     final color = ms == null
         ? _muted(context)
         : ms < 80
-        ? _green
+        ? _greenOf(context)
         : ms < 150
-        ? _amber
-        : _red;
+        ? _amberOf(context)
+        : _redOf(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
       decoration: BoxDecoration(
@@ -1425,7 +1454,7 @@ class _PowerButtonState extends State<_PowerButton>
       _spin.stop();
     }
     final ringColor = error
-        ? _red.withValues(alpha: .22)
+        ? _redOf(context).withValues(alpha: .22)
         : _accent.withValues(alpha: connected ? .3 : .16);
     return Semantics(
       button: true,
@@ -1481,7 +1510,7 @@ class _PowerButtonState extends State<_PowerButton>
                         : _surface(context),
                     boxShadow: [
                       BoxShadow(
-                        color: (error ? _red : _accent).withValues(
+                        color: (error ? _redOf(context) : _accent).withValues(
                           alpha: connected ? .45 : .22,
                         ),
                         blurRadius: connected ? 36 : 24,
@@ -1495,7 +1524,7 @@ class _PowerButtonState extends State<_PowerButton>
                     color: connected || transitioning
                         ? Colors.white
                         : error
-                        ? _red
+                        ? _redOf(context)
                         : _accent,
                   ),
                 ),
@@ -1558,10 +1587,14 @@ class _TrafficCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = me.traffic;
     final expiry = t.expiry;
-    final expiryText = expiry == null
+    final expiryDate = expiry == null
+        ? null
+        : '${expiry.year}-${expiry.month.toString().padLeft(2, '0')}-${expiry.day.toString().padLeft(2, '0')}';
+    final expiryText = expiryDate == null
         ? '永不过期'
-        : '${expiry.year}-${expiry.month.toString().padLeft(2, '0')}-${expiry.day.toString().padLeft(2, '0')}'
-              '${t.daysLeft != null ? '（剩 ${t.daysLeft} 天）' : ''}';
+        : t.isExpired
+        ? '$expiryDate（已过期）'
+        : '$expiryDate（剩 ${t.daysLeft ?? 0} 天）';
     final remainRatio = t.total <= 0
         ? 1.0
         : (t.remaining / t.total).clamp(0.0, 1.0);
@@ -1606,13 +1639,13 @@ class _TrafficCard extends StatelessWidget {
                       strokeWidth: 5.5,
                       strokeCap: StrokeCap.round,
                       backgroundColor: _accent.withValues(alpha: .13),
-                      color: lowTraffic ? _red : _accent,
+                      color: lowTraffic ? _redOf(context) : _accent,
                     ),
                     Center(
                       child: Text(
                         t.total <= 0 ? '∞' : '${(remainRatio * 100).round()}%',
                         style: TextStyle(
-                          color: lowTraffic ? _red : _accent,
+                          color: lowTraffic ? _redOf(context) : _accent,
                           fontSize: t.total <= 0 ? 19 : 13.5,
                           fontWeight: FontWeight.w700,
                         ),
@@ -1630,7 +1663,7 @@ class _TrafficCard extends StatelessWidget {
               value: remainRatio,
               minHeight: 8,
               backgroundColor: _accent.withValues(alpha: .13),
-              color: lowTraffic ? _red : _accent,
+              color: lowTraffic ? _redOf(context) : _accent,
             ),
           ),
           const SizedBox(height: 14),
@@ -1974,15 +2007,15 @@ class _NodeCard extends StatelessWidget {
     final dotColor = !s.connected
         ? _muted(context).withValues(alpha: .45)
         : ms != null
-        ? _green
-        : _red;
+        ? _greenOf(context)
+        : _redOf(context);
     final latencyColor = ms == null
         ? _muted(context)
         : ms < 80
-        ? _green
+        ? _greenOf(context)
         : ms < 150
-        ? _amber
-        : _red;
+        ? _amberOf(context)
+        : _redOf(context);
     return _Card(
       borderColor: selected ? _accent.withValues(alpha: .6) : null,
       color: selected
@@ -2187,7 +2220,7 @@ class _MeTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = state;
     final me = s.me;
-    final latest = me?.latestAndroidVersion;
+    final latest = me?.latestVersion(isWindows: _isWindows);
     final hasUpdate = latest != null && compareVersions(latest, appVersion) > 0;
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
@@ -2275,7 +2308,7 @@ class _MeTab extends StatelessWidget {
                 const Divider(indent: 51),
                 _SettingRow(
                   icon: Icons.language,
-                  title: '打开门户',
+                  title: '打开 02yun.top',
                   subtitle: '02yun.top',
                   trailing: Icon(
                     Icons.open_in_new,
@@ -2306,7 +2339,7 @@ class _MeTab extends StatelessWidget {
                   icon: Icons.system_update_outlined,
                   title: '检查更新',
                   subtitle: hasUpdate
-                      ? '当前版本 $appVersion · 门户最新 $latest'
+                      ? '当前版本 $appVersion · 最新版本 $latest'
                       : '当前版本 $appVersion · 已是最新版本',
                   trailing: hasUpdate
                       ? Container(
@@ -2335,9 +2368,9 @@ class _MeTab extends StatelessWidget {
                   onTap: () async {
                     await s.refresh();
                     if (!context.mounted) return;
-                    final l = s.me?.latestAndroidVersion;
+                    final l = s.me?.latestVersion(isWindows: _isWindows);
                     if (l != null && compareVersions(l, appVersion) > 0) {
-                      _snack(context, '门户有新版本 $l，请到门户下载');
+                      _snack(context, '发现新版本 $l，请到 02yun.top 下载');
                     } else {
                       _snack(context, '已是最新版本');
                     }
@@ -2434,18 +2467,20 @@ class _MeTab extends StatelessWidget {
             child: Container(
               height: 52,
               decoration: BoxDecoration(
-                color: _red.withValues(alpha: _isDark(context) ? .14 : .07),
+                color: _redOf(context).withValues(
+                  alpha: _isDark(context) ? .14 : .07,
+                ),
                 borderRadius: BorderRadius.circular(26),
               ),
-              child: const Row(
+              child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.logout, size: 19, color: _red),
-                  SizedBox(width: 8),
+                  Icon(Icons.logout, size: 19, color: _redOf(context)),
+                  const SizedBox(width: 8),
                   Text(
                     '退出登录',
                     style: TextStyle(
-                      color: _red,
+                      color: _redOf(context),
                       fontSize: 15.5,
                       fontWeight: FontWeight.w600,
                     ),
@@ -2532,7 +2567,7 @@ class _MeTab extends StatelessWidget {
             Text(
               '02 云官方客户端，登录账号自动导入订阅。\n\n'
               '代理核心：sing-box（github.com/SagerNet/sing-box），'
-              'GPL-3.0 开源协议。本应用源码随门户提供。',
+              'GPL-3.0 开源协议。本应用源码随 02yun.top 提供。',
               style: TextStyle(color: _muted(c), fontSize: 13.5, height: 1.45),
             ),
           ],
@@ -2560,7 +2595,7 @@ class _MeTab extends StatelessWidget {
           ),
           TextButton(
             onPressed: () => Navigator.pop(c, true),
-            style: TextButton.styleFrom(foregroundColor: _red),
+            style: TextButton.styleFrom(foregroundColor: _redOf(c)),
             child: const Text('退出'),
           ),
         ],
@@ -2754,6 +2789,51 @@ class _LogPageState extends State<LogPage> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+
+class _AccountAlertStrip extends StatelessWidget {
+  final String message;
+  final bool severe;
+  const _AccountAlertStrip({required this.message, required this.severe});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = severe ? _redOf(context) : _amberOf(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: _isDark(context) ? .16 : .09),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: .28)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(
+              severe ? Icons.error_outline : Icons.warning_amber_rounded,
+              size: 18,
+              color: color,
+            ),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                color: color,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

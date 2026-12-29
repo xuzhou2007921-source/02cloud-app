@@ -48,4 +48,11 @@ object VpnState {
         val f = File(ctx.filesDir, "last_config.json")
         return if (f.exists()) f.readText() else null
     }
+
+    /** Remove persisted config containing node credentials on explicit disconnect/logout. */
+    fun clearConfig(ctx: Context) {
+        val f = File(ctx.filesDir, "last_config.json")
+        if (f.exists()) f.delete()
+        prefs(ctx).edit().putBoolean("was_running", false).apply()
+    }
 }

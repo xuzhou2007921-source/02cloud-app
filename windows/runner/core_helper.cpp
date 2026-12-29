@@ -102,20 +102,10 @@ void WriteTextFile(const std::wstring& path, const std::string& text) {
   }
 }
 
-BOOL WINAPI IgnoreCtrlEvent(DWORD /*event*/) {
-  // The helper shares its (hidden) console with sing-box so it can
-  // deliver Ctrl+Break to the core's process group; never die from
-  // console events ourselves.
-  return TRUE;
-}
-
-void StopCore(HANDLE core_process, DWORD core_pid, const Options& options) {
+void StopCore(HANDLE core_process, DWORD /*core_pid*/, const Options& options) {
   if (::WaitForSingleObject(core_process, 0) == WAIT_OBJECT_0) return;
-  LogLine(options, "stopping core (Ctrl+Break)");
-  ::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, core_pid);
-  if (::WaitForSingleObject(core_process, 4000) == WAIT_OBJECT_0) return;
-  LogLine(options, "core did not stop gracefully; terminating");
-  ::TerminateProcess(core_process, 1);
+  LogLine(options, "stopping core");
+  ::TerminateProcess(core_process, 0);
   ::WaitForSingleObject(core_process, 3000);
 }
 
@@ -132,14 +122,10 @@ int Run() {
   Options options;
   if (!ParseOptions(CommandLineArgs(), &options)) return 2;
 
-  // Hidden console: sing-box inherits it and runs in its own process
-  // group, which is what makes GenerateConsoleCtrlEvent deliverable.
-  if (::AllocConsole()) {
-    ::SetConsoleTitleW(L"02 云核心");
-    HWND console = ::GetConsoleWindow();
-    if (console) ::ShowWindow(console, SW_HIDE);
-  }
-  ::SetConsoleCtrlHandler(IgnoreCtrlEvent, TRUE);
+  // Launch sing-box with CREATE_NO_WINDOW instead of AllocConsole() +
+  // ShowWindow(SW_HIDE) so connecting in TUN mode never flashes a black
+  // console window. When sing-box exits, the wintun driver tears down
+  // the adapter and WFP routes automatically.
 
   std::wstring command_line = QuoteArg(options.exe) + L" run -c " +
                               QuoteArg(options.config) + L" -D " +
@@ -154,7 +140,7 @@ int Run() {
   mutable_command.push_back(L'\0');
   BOOL created = ::CreateProcessW(
       options.exe.c_str(), mutable_command.data(), nullptr, nullptr, FALSE,
-      CREATE_NEW_PROCESS_GROUP, nullptr,
+      CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
       options.workdir.empty() ? nullptr : options.workdir.c_str(), &startup,
       &process);
   if (!created) {

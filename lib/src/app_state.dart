@@ -48,6 +48,7 @@ class AppState extends ChangeNotifier {
   String? _clashSecret;
   ClashApi? _clash;
   Timer? _trafficTimer;
+  bool _switchingMode = false;
 
   void poke() => notifyListeners();
 
@@ -89,7 +90,7 @@ class AppState extends ChangeNotifier {
       _updateTray();
     }
     selectedNode = storage.selectedNode;
-    nodes = storage.cachedNodes();
+    nodes = await storage.cachedNodes();
     core.stateStream.listen((s) async {
       coreState = s;
       if (s == CoreState.error) {
@@ -101,7 +102,7 @@ class AppState extends ChangeNotifier {
       if (Platform.isWindows) _updateTray();
       if (s == CoreState.running) {
         _startTrafficPolling();
-        refreshLatency();
+        if (_clash != null) refreshLatency();
       } else {
         _trafficTimer?.cancel();
         if (s == CoreState.stopped) sessionTraffic = (up: 0, down: 0);
@@ -141,18 +142,25 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
-    if (connected || transitioning) await disconnect();
+    if (connected || transitioning) {
+      try {
+        await disconnect();
+      } catch (_) {}
+    }
     final t = token;
     token = null;
     me = null;
     nodes = [];
     latency = {};
+    _clash = null;
     await storage.clearLogin();
+    await core.clearPersistedConfig();
     if (t != null) unawaited(api.logout(t));
     notifyListeners();
   }
 
-  /// Refresh me + nodes from portal. On auth failure, drop to login.
+  /// Refresh me + nodes from server. On auth failure (401), disconnect any
+  /// active tunnel first, clear credentials, and drop to login.
   Future<void> refresh({bool silent = false}) async {
     final t = token;
     if (t == null) return;
@@ -168,8 +176,18 @@ class AppState extends ChangeNotifier {
       loadError = null;
     } on PortalException catch (e) {
       if (e.isAuth) {
+        if (connected || transitioning) {
+          try {
+            await disconnect();
+          } catch (_) {}
+        }
         token = null;
+        me = null;
+        nodes = [];
+        latency = {};
+        _clash = null;
         await storage.clearLogin();
+        await core.clearPersistedConfig();
         loadError = '登录已过期，请重新登录';
       } else if (!silent) {
         loadError = e.message;
@@ -215,21 +233,27 @@ class AppState extends ChangeNotifier {
       notifyListeners();
       rethrow;
     }
-    // Apply remembered selection once the control plane is up.
-    unawaited(_applySelection());
-    unawaited(refreshLatency());
+    // Wait for control plane readiness, apply remembered selection, then
+    // trigger the initial latency check once _clash is confirmed alive.
+    unawaited(_applySelectionAndPing());
   }
 
-  Future<void> _applySelection() async {
+  Future<void> _applySelectionAndPing() async {
+    var ready = false;
     for (var i = 0; i < 20; i++) {
-      if (_clash != null && await _clash!.ping()) break;
+      if (_clash != null && await _clash!.ping()) {
+        ready = true;
+        break;
+      }
       await Future<void>.delayed(const Duration(milliseconds: 500));
     }
-    if (selectedNode != 'auto' && _clash != null) {
+    if (!ready || _clash == null) return;
+    if (selectedNode != 'auto') {
       try {
         await _clash!.select(selectedNode);
       } catch (_) {}
     }
+    await refreshLatency();
   }
 
   Future<void> disconnect() => core.stop();
@@ -252,12 +276,27 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setRouteMode(RouteMode mode) async {
+    if (_switchingMode) return;
     await storage.setRouteMode(mode);
     notifyListeners();
     if (connected) {
-      // Mode is baked into the generated config; reconnect to apply.
-      await disconnect();
-      await connect();
+      // Mode is baked into the generated config; wait for a clean stop
+      // before reconnecting so Android VpnService does not race.
+      _switchingMode = true;
+      try {
+        await disconnect();
+        if (coreState != CoreState.stopped) {
+          await core.stateStream
+              .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
+              .timeout(
+                const Duration(seconds: 6),
+                onTimeout: () => coreState,
+              );
+        }
+        await connect();
+      } finally {
+        _switchingMode = false;
+      }
     }
   }
 

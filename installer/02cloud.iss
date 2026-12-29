@@ -1,11 +1,11 @@
 ; 02 云 Windows installer (Inno Setup 6).
 ; Per-user install (no admin needed to install; TUN elevation is asked
 ; at connect time via UAC). Built in CI:
-;   ISCC /DMyAppVersion=2.0.2 /DSourceDir=<Release dir> installer\02cloud.iss
+;   ISCC /DMyAppVersion=2.0.3 /DSourceDir=<Release dir> installer\02cloud.iss
 ; Output: installer\Output\02Cloud-<version>-windows-amd64-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.2"
+  #define MyAppVersion "2.0.3"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\windows\x64\runner\Release"
@@ -66,12 +66,40 @@ Type: files; Name: "{app}\cache.db"
 Type: files; Name: "{app}\*.log"
 
 [Code]
-// Stop the app/core and make sure we never leave the WinINET system
-// proxy pointing at a dead local core after uninstall. The app itself
-// restores the exact previous values on disconnect/quit; this is the
-// last-resort guard for uninstalling while connected. An elevated TUN
-// core cannot be killed from here, but it exits on its own when the
-// app process dies (helper parent watch).
+const
+  INTERNET_OPTION_REFRESH = 37;
+  INTERNET_OPTION_SETTINGS_CHANGED = 39;
+
+function InternetSetOption(hInternet: LongWord; dwOption: DWORD;
+  lpBuffer: LongWord; dwBufferLength: DWORD): BOOL;
+  external 'InternetSetOptionW@wininet.dll stdcall';
+
+// Stop only our own 02Cloud.exe and any sing-box.exe running from {app}
+// so we never kill another proxy client's sing-box.exe.
+procedure StopAppProcesses();
+var
+  ResultCode: Integer;
+  AppDir: String;
+  PsCmd: String;
+begin
+  Exec('taskkill.exe', '/IM 02Cloud.exe /F', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  AppDir := ExpandConstant('{app}');
+  StringChangeEx(AppDir, '''', '''''', True);
+  PsCmd := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
+    '$dir = ''' + AppDir + '''; ' +
+    'Get-CimInstance Win32_Process -Filter \"Name=''sing-box.exe''\" -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  // Give any exiting helper/core a moment to release file handles.
+  Sleep(600);
+end;
+
+// Make sure we never leave the WinINET system proxy pointing at a dead
+// local core after uninstall or upgrade, and broadcast the change so
+// browsers pick it up immediately.
 procedure RestoreProxyIfOurs();
 var
   Enabled: Cardinal;
@@ -88,21 +116,16 @@ begin
     RegWriteDWordValue(HKCU,
       'Software\Microsoft\Windows\CurrentVersion\Internet Settings',
       'ProxyEnable', 0);
+    InternetSetOption(0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0);
+    InternetSetOption(0, INTERNET_OPTION_REFRESH, 0, 0);
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // Ask the app to quit via its single-instance window first is not
-    // reliable from here; terminate app + unelevated core directly.
-    Exec('taskkill.exe', '/IM 02Cloud.exe /F', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill.exe', '/IM sing-box.exe /F', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
+    StopAppProcesses();
     RestoreProxyIfOurs();
     // Remove autostart entry.
     RegDeleteValue(HKCU,
@@ -111,17 +134,12 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
 begin
   // Upgrading over a running copy: stop it so files can be replaced.
   // (User data/login in %APPDATA% is untouched.)
   if CurStep = ssInstall then
   begin
-    Exec('taskkill.exe', '/IM 02Cloud.exe /F', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill.exe', '/IM sing-box.exe /F', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
+    StopAppProcesses();
     RestoreProxyIfOurs();
   end;
 end;

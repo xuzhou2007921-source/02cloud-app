@@ -66,14 +66,26 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return platform_result;
   }
 
-  // Minimum window size (logical px, DPI-scaled) so the desktop layout
-  // never collapses into a stretched phone UI.
+  // Minimum window size (logical px, DPI-scaled), clamped to the active
+  // monitor work area so 1080p@150% or 1366x768@125% never clips behind
+  // the taskbar.
   if (message == WM_GETMINMAXINFO) {
     UINT dpi = ::GetDpiForWindow(hwnd);
     double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+    LONG min_w = static_cast<LONG>(820 * scale);
+    LONG min_h = static_cast<LONG>(540 * scale);
+    HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && ::GetMonitorInfoW(mon, &mi)) {
+      LONG work_w = mi.rcWork.right - mi.rcWork.left;
+      LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
+      if (work_w > 0 && min_w > work_w - 32) min_w = work_w - 32;
+      if (work_h > 0 && min_h > work_h - 32) min_h = work_h - 32;
+    }
     auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-    info->ptMinTrackSize.x = static_cast<LONG>(860 * scale);
-    info->ptMinTrackSize.y = static_cast<LONG>(560 * scale);
+    info->ptMinTrackSize.x = min_w > 480 ? min_w : 480;
+    info->ptMinTrackSize.y = min_h > 360 ? min_h : 360;
     return 0;
   }
 

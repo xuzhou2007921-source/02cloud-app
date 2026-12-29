@@ -67,19 +67,37 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project, start_minimized);
   // Default desktop size (logical px, DPI-scaled by Win32Window::Create),
-  // centered on the primary monitor.
-  Win32Window::Size size(1080, 720);
-  int screen_width = ::GetSystemMetrics(SM_CXSCREEN);
-  int screen_height = ::GetSystemMetrics(SM_CYSCREEN);
+  // clamped to the primary monitor work area so high-DPI 1080p/768p
+  // screens never clip behind the taskbar.
+  RECT work_area{};
+  if (!::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0)) {
+    work_area.left = 0;
+    work_area.top = 0;
+    work_area.right = ::GetSystemMetrics(SM_CXSCREEN);
+    work_area.bottom = ::GetSystemMetrics(SM_CYSCREEN);
+  }
+  UINT dpi = ::GetDpiForSystem();
+  double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+  int work_x = static_cast<int>(work_area.left / scale);
+  int work_y = static_cast<int>(work_area.top / scale);
+  int work_w = static_cast<int>((work_area.right - work_area.left) / scale);
+  int work_h = static_cast<int>((work_area.bottom - work_area.top) / scale);
+
+  int target_w = 1080;
+  int target_h = 720;
+  if (work_w > 0 && target_w > work_w - 40) {
+    target_w = work_w - 40 > 720 ? work_w - 40 : (work_w > 480 ? work_w : 480);
+  }
+  if (work_h > 0 && target_h > work_h - 40) {
+    target_h = work_h - 40 > 500 ? work_h - 40 : (work_h > 360 ? work_h : 360);
+  }
+  Win32Window::Size size(static_cast<unsigned int>(target_w),
+                         static_cast<unsigned int>(target_h));
+  int origin_x = work_w > target_w ? work_x + (work_w - target_w) / 2 : work_x;
+  int origin_y = work_h > target_h ? work_y + (work_h - target_h) / 2 : work_y;
   Win32Window::Point origin(
-      screen_width > static_cast<int>(size.width)
-          ? static_cast<unsigned int>(
-                (screen_width - static_cast<int>(size.width)) / 2)
-          : 10,
-      screen_height > static_cast<int>(size.height)
-          ? static_cast<unsigned int>(
-                (screen_height - static_cast<int>(size.height)) / 2)
-          : 10);
+      origin_x > 0 ? static_cast<unsigned int>(origin_x) : 0,
+      origin_y > 0 ? static_cast<unsigned int>(origin_y) : 0);
   if (!window.Create(L"02 云", origin, size)) {
     return EXIT_FAILURE;
   }

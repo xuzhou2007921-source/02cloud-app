@@ -134,7 +134,10 @@ class SingBoxConfig {
         'server': '8.8.8.8',
         'detour': selectorTag,
       },
-      {'type': 'udp', 'tag': 'direct-dns', 'server': '223.5.5.5'},
+      // AliDNS over HTTPS (TCP 443 to IP literal 223.5.5.5): fast in CN,
+      // immune to ISP plaintext DNS hijacking, and still resolves domain
+      // nodes on corporate/campus/overseas networks that block UDP 53.
+      {'type': 'https', 'tag': 'direct-dns', 'server': '223.5.5.5'},
       if (mode != RouteMode.direct)
         {
           'type': 'fakeip',

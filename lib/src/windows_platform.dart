@@ -90,6 +90,17 @@ class WindowsPlatform {
   Future<bool> killProcess(int pid) async =>
       await _invoke<bool>('killProcess', {'pid': pid}) ?? false;
 
+  /// Assign a child core process (system-proxy mode sing-box.exe) to a
+  /// runner-owned Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so
+  /// it is automatically terminated even if the app crashes or logs off.
+  Future<bool> attachCoreJob(int pid) async =>
+      await _invoke<bool>('attachCoreJob', {'pid': pid}) ?? false;
+
+  /// Register the active config.json path with the runner so native
+  /// shutdown/WM_ENDSESSION can wipe node credentials if Dart cannot.
+  Future<void> setConfigFile(String? path) =>
+      _invoke<void>('setConfigFile', {'path': path});
+
   // ---------------------------------------------------------- system proxy
   /// Current WinINET per-user proxy settings.
   Future<({bool enabled, String server, String override})>

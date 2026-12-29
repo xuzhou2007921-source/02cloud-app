@@ -75,11 +75,36 @@ class TrafficInfo {
   DateTime? get expiry => expiryTimeMs <= 0
       ? null
       : DateTime.fromMillisecondsSinceEpoch(expiryTimeMs);
+  bool get isExpired {
+    final e = expiry;
+    return e != null && DateTime.now().isAfter(e);
+  }
+
   int? get daysLeft {
     final e = expiry;
     if (e == null) return null;
-    return e.difference(DateTime.now()).inDays;
+    final diff = e.difference(DateTime.now());
+    if (diff.isNegative) return 0;
+    return diff.inDays;
   }
+}
+
+class AccountWarning {
+  final String type;
+  final String level; // warn | danger | critical
+  final String message;
+
+  const AccountWarning({
+    required this.type,
+    required this.level,
+    required this.message,
+  });
+
+  factory AccountWarning.fromJson(Map<String, dynamic> j) => AccountWarning(
+    type: (j['type'] ?? '') as String,
+    level: (j['level'] ?? 'warn') as String,
+    message: (j['message'] ?? '') as String,
+  );
 }
 
 class MeInfo {
@@ -92,7 +117,9 @@ class MeInfo {
   final int usageToday;
   final int usageYesterday;
   final int usageLast7;
+  final List<AccountWarning> warnings;
   final String? latestAndroidVersion;
+  final String? latestWindowsVersion;
 
   const MeInfo({
     required this.username,
@@ -101,18 +128,30 @@ class MeInfo {
     required this.announcement,
     required this.announcementUpdatedAt,
     required this.traffic,
+    this.warnings = const [],
     required this.usageToday,
     required this.usageYesterday,
     required this.usageLast7,
     required this.latestAndroidVersion,
+    this.latestWindowsVersion,
   });
+
+  String? latestVersion({required bool isWindows}) =>
+      isWindows ? latestWindowsVersion : latestAndroidVersion;
 
   factory MeInfo.fromJson(Map<String, dynamic> j) {
     final ann = (j['announcement'] as Map?) ?? const {};
     final usage = (j['usage'] as Map?) ?? const {};
     final latest = (j['latest_client'] as Map?) ?? const {};
     final android = (latest['android'] as Map?) ?? const {};
+    final windows = (latest['windows'] as Map?) ?? const {};
     final user = (j['user'] as Map?) ?? const {};
+    final rawWarnings = (j['warnings'] as List?) ?? const [];
+    final warnings = rawWarnings
+        .whereType<Map>()
+        .map((w) => AccountWarning.fromJson(w.cast<String, dynamic>()))
+        .where((w) => w.message.isNotEmpty)
+        .toList();
     return MeInfo(
       username: (user['username'] ?? '') as String,
       isAdmin: user['is_admin'] == true,
@@ -122,10 +161,12 @@ class MeInfo {
       traffic: TrafficInfo.fromJson(
         ((j['traffic'] as Map?) ?? const {}).cast<String, dynamic>(),
       ),
+      warnings: warnings,
       usageToday: (usage['today'] as num?)?.toInt() ?? 0,
       usageYesterday: (usage['yesterday'] as num?)?.toInt() ?? 0,
       usageLast7: (usage['last7_total'] as num?)?.toInt() ?? 0,
       latestAndroidVersion: android['version'] as String?,
+      latestWindowsVersion: windows['version'] as String?,
     );
   }
 }

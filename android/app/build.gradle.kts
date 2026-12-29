@@ -39,6 +39,12 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // libbox.aar only ships arm64-v8a native libs; exclude incomplete
+        // armeabi-v7a / x86_64 dirs from dependencies so 32-bit/x86_64
+        // devices don't install a broken APK that crashes on launch.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {

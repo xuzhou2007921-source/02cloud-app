@@ -32,12 +32,15 @@ class Storage {
     }
   }
 
+  bool get _requireEncryption => Platform.isWindows || Platform.isAndroid;
+
   Future<void> saveToken(String token, int expiresAt, String username) async {
     final enc = await _encrypt(token);
-    if (enc == null && Platform.isWindows) {
-      // DPAPI channel is built into the Windows runner; if it ever
-      // fails, refuse to downgrade the token to plaintext.
-      throw StateError('令牌加密存储失败（DPAPI），请重试');
+    if (enc == null && _requireEncryption) {
+      // Refuse to silently downgrade the login token to plaintext on
+      // platforms with built-in secure storage (Android Keystore /
+      // Windows DPAPI).
+      throw StateError('令牌加密存储失败，请重试');
     }
     if (enc != null) {
       await _prefs.setString('token_enc', enc);
@@ -57,7 +60,19 @@ class Storage {
     }
     final enc = _prefs.getString('token_enc');
     if (enc != null) return _decrypt(enc);
-    return _prefs.getString('token_plain');
+    final plain = _prefs.getString('token_plain');
+    if (plain != null && _requireEncryption) {
+      // One-time migration from pre-v2.0.3 plaintext fallback: re-encrypt
+      // and wipe the plaintext key.
+      final migrated = await _encrypt(plain);
+      await _prefs.remove('token_plain');
+      if (migrated != null) {
+        await _prefs.setString('token_enc', migrated);
+        return plain;
+      }
+      return null;
+    }
+    return plain;
   }
 
   String? get username => _prefs.getString('username');
@@ -69,20 +84,47 @@ class Storage {
       'token_expires_at',
       'username',
       'nodes_cache',
+      'nodes_cache_enc',
       'me_cache',
     ]) {
       await _prefs.remove(k);
     }
   }
 
-  Future<void> cacheNodes(List<PortalNode> nodes) => _prefs.setString(
-    'nodes_cache',
-    jsonEncode(nodes.map((n) => n.toJson()).toList()),
-  );
+  Future<void> cacheNodes(List<PortalNode> nodes) async {
+    final raw = jsonEncode(nodes.map((n) => n.toJson()).toList());
+    // Always remove any legacy plaintext cache.
+    await _prefs.remove('nodes_cache');
+    final enc = await _encrypt(raw);
+    if (enc != null) {
+      await _prefs.setString('nodes_cache_enc', enc);
+    } else if (!_requireEncryption) {
+      await _prefs.setString('nodes_cache', raw);
+    } else {
+      await _prefs.remove('nodes_cache_enc');
+    }
+  }
 
-  List<PortalNode> cachedNodes() {
+  Future<List<PortalNode>> cachedNodes() async {
     try {
-      final raw = _prefs.getString('nodes_cache');
+      String? raw;
+      final enc = _prefs.getString('nodes_cache_enc');
+      if (enc != null) {
+        raw = await _decrypt(enc);
+      } else {
+        final legacy = _prefs.getString('nodes_cache');
+        if (legacy != null) {
+          raw = legacy;
+          final parsed = (jsonDecode(raw) as List)
+              .map(
+                (e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()),
+              )
+              .toList();
+          // Migrate legacy plaintext cache to encrypted storage and delete it.
+          await cacheNodes(parsed);
+          return parsed;
+        }
+      }
       if (raw == null) return [];
       return (jsonDecode(raw) as List)
           .map((e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()))

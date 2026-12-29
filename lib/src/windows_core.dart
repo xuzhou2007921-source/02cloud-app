@@ -168,6 +168,7 @@ class WindowsCore implements ProxyCore {
       clashPort: _clashPort,
     );
     await _writeConfig(buildConfig(plan));
+    await WindowsPlatform.instance.setConfigFile(_configFile.path);
     await _checkConfig(coreExe);
     for (final f in [_pidFile, _stopFile, _exitFile]) {
       if (await f.exists()) await f.delete();
@@ -231,6 +232,7 @@ class WindowsCore implements ProxyCore {
       clashPort: _clashPort,
     );
     await _writeConfig(buildConfig(plan));
+    await WindowsPlatform.instance.setConfigFile(_configFile.path);
     await _checkConfig(coreExe);
     _coreExited = false;
     _coreProcess = await Process.start(coreExe.path, [
@@ -241,6 +243,12 @@ class WindowsCore implements ProxyCore {
       _supportDir.path,
     ], workingDirectory: _supportDir.path);
     _corePid = _coreProcess!.pid;
+    // Record core.pid and bind to a Job Object so crashes/closes never
+    // leave an orphan sing-box.exe holding the local port.
+    try {
+      await _pidFile.writeAsString('${_corePid!}');
+    } catch (_) {}
+    await WindowsPlatform.instance.attachCoreJob(_corePid!);
     _captureOutput(_coreProcess!);
     unawaited(
       _coreProcess!.exitCode.then((_) {
@@ -357,7 +365,11 @@ class WindowsCore implements ProxyCore {
         if (await f.exists()) await f.delete();
       } catch (_) {}
     }
+    await WindowsPlatform.instance.setConfigFile(null);
   }
+
+  @override
+  Future<void> clearPersistedConfig() => _deleteRuntimeFiles();
 
   /// Watch for unexpected core death while running.
   void _startMonitor() {
@@ -395,14 +407,25 @@ class WindowsCore implements ProxyCore {
     final platform = WindowsPlatform.instance;
     final previous = await platform.getSystemProxy();
     final ours = '127.0.0.1:$mixedPort';
-    // If the current value is already ours (stale from a crash), the
-    // "previous" to restore is simply no proxy.
-    final staleOurs =
-        previous.enabled &&
-        (previous.server == ours || previous.server == '127.0.0.1:7890');
-    final restore = staleOurs
-        ? (enabled: false, server: '', override: previous.override)
-        : previous;
+    // Only treat the existing system proxy as stale-ours if our own
+    // guard file recorded that we owned it (never blindly overwrite
+    // another app's 127.0.0.1:7890 proxy).
+    ({bool enabled, String server, String override}) restore = previous;
+    if (previous.enabled && await _guardFile.exists()) {
+      try {
+        final existingGuard =
+            (jsonDecode(await _guardFile.readAsString()) as Map)
+                .cast<String, dynamic>();
+        final prevOurs = existingGuard['ours'] as String?;
+        if (prevOurs != null && previous.server == prevOurs) {
+          restore = (
+            enabled: existingGuard['enabled'] == true,
+            server: (existingGuard['server'] as String?) ?? '',
+            override: (existingGuard['override'] as String?) ?? previous.override,
+          );
+        }
+      } catch (_) {}
+    }
     _ourProxyServer = ours;
     // Guard file first: runner + next startup can restore from it even
     // if we die right after flipping the registry.

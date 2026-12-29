@@ -38,9 +38,46 @@ bool g_tray_added = false;
 bool g_connected = false;
 bool g_close_to_tray = true;
 bool g_quitting = false;
+bool g_quit_requested = false;
 UINT g_taskbar_created_message = 0;
+HANDLE g_core_job = nullptr;
 std::wstring g_proxy_guard_file;
+std::wstring g_config_file;
 std::wstring g_tray_tooltip = L"02 云";
+
+bool AttachProcessToCoreJob(DWORD pid) {
+  if (pid == 0) return false;
+  if (!g_core_job) {
+    g_core_job = ::CreateJobObjectW(nullptr, nullptr);
+    if (!g_core_job) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!::SetInformationJobObject(
+            g_core_job, JobObjectExtendedLimitInformation, &info,
+            sizeof(info))) {
+      ::CloseHandle(g_core_job);
+      g_core_job = nullptr;
+      return false;
+    }
+  }
+  HANDLE process =
+      ::OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
+  if (!process) return false;
+  bool ok = ::AssignProcessToJobObject(g_core_job, process) != FALSE;
+  ::CloseHandle(process);
+  return ok;
+}
+
+void CleanupCoreResources() {
+  if (g_core_job) {
+    ::CloseHandle(g_core_job);
+    g_core_job = nullptr;
+  }
+  if (!g_config_file.empty()) {
+    ::DeleteFileW(g_config_file.c_str());
+    g_config_file.clear();
+  }
+}
 
 // ------------------------------------------------------------ utf helpers
 std::wstring Utf16FromUtf8(const std::string& utf8) {
@@ -515,6 +552,13 @@ void Register(flutter::BinaryMessenger* messenger, HWND hwnd) {
                     ::TerminateProcess(process, 1) != FALSE;
           if (process) ::CloseHandle(process);
           result->Success(flutter::EncodableValue(ok));
+        } else if (method == "attachCoreJob") {
+          DWORD pid = static_cast<DWORD>(GetInt(map, "pid"));
+          result->Success(
+              flutter::EncodableValue(AttachProcessToCoreJob(pid)));
+        } else if (method == "setConfigFile") {
+          g_config_file = Utf16FromUtf8(GetString(map, "path"));
+          result->Success();
         } else if (method == "getSystemProxy") {
           ProxySettings settings = ReadSystemProxy();
           flutter::EncodableMap out;
@@ -550,6 +594,7 @@ void Register(flutter::BinaryMessenger* messenger, HWND hwnd) {
         } else if (method == "exitApp") {
           g_quitting = true;
           RestoreGuardedProxy();
+          CleanupCoreResources();
           RemoveTrayIcon();
           if (g_hwnd) ::PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
           result->Success();
@@ -664,18 +709,31 @@ bool HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
         return false;
     }
   }
-  if (message == WM_CLOSE && g_close_to_tray && !g_quitting) {
-    ::ShowWindow(hwnd, SW_HIDE);
-    *result = 0;
-    return true;
+  if (message == WM_CLOSE && !g_quitting) {
+    if (g_close_to_tray) {
+      ::ShowWindow(hwnd, SW_HIDE);
+      *result = 0;
+      return true;
+    }
+    if (!g_quit_requested) {
+      // Ask Dart to disconnect cleanly (stop sing-box.exe, delete
+      // config.json, restore proxy) and call exitApp(). A second click
+      // falls through to DestroyWindow if Dart is unresponsive.
+      g_quit_requested = true;
+      InvokeTrayAction("quit");
+      *result = 0;
+      return true;
+    }
   }
   if (message == WM_ENDSESSION && wparam) {
     RestoreGuardedProxy();
+    CleanupCoreResources();
     RemoveTrayIcon();
     return false;
   }
   if (message == WM_DESTROY) {
     RestoreGuardedProxy();
+    CleanupCoreResources();
     RemoveTrayIcon();
     return false;
   }
@@ -684,6 +742,7 @@ bool HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
 
 void Shutdown() {
   RestoreGuardedProxy();
+  CleanupCoreResources();
   RemoveTrayIcon();
 }
 

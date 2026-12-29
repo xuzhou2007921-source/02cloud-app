@@ -59,6 +59,10 @@ abstract class ProxyCore {
   Future<void> recoverStaleState();
   Future<void> stop();
 
+  /// Delete any persisted runtime/boot config containing node credentials
+  /// (e.g. Android last_config.json on logout or 401 expiry).
+  Future<void> clearPersistedConfig() async {}
+
   /// Directory holding the bundled geoip-cn/geosite-cn rule-sets
   /// (extracted from assets on first use); null when unavailable.
   Future<String?> ruleSetDir();
@@ -152,11 +156,25 @@ class AndroidCore implements ProxyCore {
 
   @override
   Future<void> stop() async {
+    if (_state == CoreState.stopped) return;
     _set(CoreState.stopping);
+    final stoppedFuture = _controller.stream
+        .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
+        .timeout(const Duration(seconds: 6), onTimeout: () => CoreState.stopped);
     try {
       await _method.invokeMethod('stop');
+      await stoppedFuture;
     } catch (_) {}
-    _set(CoreState.stopped);
+    if (_state != CoreState.stopped) {
+      _set(CoreState.stopped);
+    }
+  }
+
+  @override
+  Future<void> clearPersistedConfig() async {
+    try {
+      await _method.invokeMethod('clearConfig');
+    } catch (_) {}
   }
 
   /// Directory (app-private) where bundled rule-sets were extracted by

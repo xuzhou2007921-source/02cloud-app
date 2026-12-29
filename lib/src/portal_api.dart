@@ -57,16 +57,16 @@ class PortalApi {
                   : _client.post(uri, headers: headers, body: jsonEncode(body)))
               .timeout(const Duration(seconds: 20));
     } on TimeoutException {
-      throw PortalException('连接门户超时，请检查网络');
+      throw PortalException('连接 02 云服务器超时，请检查网络');
     } catch (_) {
-      throw PortalException('无法连接门户，请检查网络');
+      throw PortalException('无法连接 02 云服务器，请检查网络');
     }
     Map<String, dynamic> data;
     try {
       data = (jsonDecode(utf8.decode(resp.bodyBytes)) as Map)
           .cast<String, dynamic>();
     } catch (_) {
-      throw PortalException('门户响应异常（${resp.statusCode}）', resp.statusCode);
+      throw PortalException('02 云服务器响应异常（${resp.statusCode}）', resp.statusCode);
     }
     if (resp.statusCode != 200 || data['success'] != true) {
       throw PortalException(
@@ -86,7 +86,7 @@ class PortalApi {
     final user = (d['user'] as Map?) ?? const {};
     final token = d['token'] as String?;
     if (token == null || token.isEmpty) {
-      throw PortalException('门户未返回登录令牌，请更新门户后重试');
+      throw PortalException('服务器未返回登录令牌，请稍后重试');
     }
     return LoginResult(
       token: token,
@@ -106,7 +106,7 @@ class PortalApi {
         .map((e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()))
         .where((n) => n.host.isNotEmpty && n.credential.isNotEmpty)
         .toList();
-    if (nodes.isEmpty) throw PortalException('门户未返回可用节点');
+    if (nodes.isEmpty) throw PortalException('暂无可用节点，请联系管理员');
     return nodes;
   }
 

@@ -44,6 +44,10 @@ class MainActivity : FlutterActivity() {
                         startService(intent)
                         result.success(null)
                     }
+                    "clearConfig" -> {
+                        VpnState.clearConfig(this)
+                        result.success(null)
+                    }
                     "state" -> result.success(VpnState.state)
                     "ruleSetDir" -> result.success(extractRuleSets())
                     "logs" -> {
