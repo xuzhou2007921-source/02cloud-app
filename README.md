@@ -5,7 +5,7 @@
 
 - **壳**：Flutter（`lib/`），安卓先行、Windows 二期共用 UI/逻辑。
   包名 `com.portal02.cloud`、与 v1.0.0 同一签名 keystore，可原地
-  升级。版本 2.0.0 (200)。
+  升级。版本 2.0.1 (201)。
 - **核心**：[sing-box](https://github.com/SagerNet/sing-box) 1.14.12
   （GPL-3.0）。安卓 libbox AAR 自行 gomobile 构建（`docs/core-spike.md`）；
   Windows 官方二进制子进程 + wintun（`docs/windows-plan.md`）。
@@ -48,10 +48,23 @@ flutter build apk --release --target-platform android-arm64
 指向 `~/workspace/02cloud-client/release.keystore`，**丢了无法原地
 升级，务必备份**）。
 
+## 更新记录
+
+- **2.0.1 (2026-12-29)**：用户真机试装 2.0.0（登录/节点/我的页正常，
+  但首页截图显示「连接失败」，原因待日志确认）。全 UI 打磨：自定义
+  底栏（滑动指示器、edge-to-edge）、登录/首页/节点/我的/弹窗/底部
+  抽屉/深色主题统一设计令牌，公告可关闭，检查更新不再显示降级，
+  节点未测速/选中态更清晰。新增连接日志（我的 → 查看日志，自动
+  脱敏可复制，首页失败态可直达）；连接流程修复：VPN 授权与通知
+  权限弹窗不再叠加、核心启动失败重置 command server 以便重试、
+  前台服务类型显式声明、规则集缺失时不再启动时远程下载。
+  APK 未托管门户，等用户复测。
+- **2.0.0 (2026-12-29)**：首版 MVP，用户真机试装。
+
 ## 已知限制
 
-- 无安卓真机：VPN 实际行为未经真机验证，靠配置校验+静态检查+
-  用户试装迭代。
+- VPN 实际连通仍待用户复测确认（2.0.0 截图为连接失败）；2.0.1
+  内置日志页用于定位。
 - 延迟测速需连接后（urltest 经核心）。
 - 分应用代理配置层已支持，UI 未做。
 - Windows 未构建：计划+CI 骨架已备，需建 GitHub 仓库后跑；

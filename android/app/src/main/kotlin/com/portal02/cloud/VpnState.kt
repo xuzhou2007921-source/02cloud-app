@@ -7,6 +7,21 @@ import java.io.File
 object VpnState {
     @Volatile var state: String = "stopped" // stopped|starting|running|stopping|error
     @Volatile var listener: ((String) -> Unit)? = null
+    @Volatile var lastError: String? = null
+
+    fun setError(ctx: Context, message: String) {
+        lastError = CoreLog.sanitize(message).take(500)
+        prefs(ctx).edit().putString("last_error", lastError).apply()
+        set("error")
+    }
+
+    fun lastError(ctx: Context): String? =
+        lastError ?: prefs(ctx).getString("last_error", null).also { lastError = it }
+
+    fun clearError(ctx: Context) {
+        lastError = null
+        prefs(ctx).edit().remove("last_error").apply()
+    }
 
     fun set(s: String) {
         state = s

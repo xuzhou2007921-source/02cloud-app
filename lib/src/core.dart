@@ -100,6 +100,79 @@ class AndroidCore implements ProxyCore {
       return null;
     }
   }
+
+  Future<String?> logFilePath() async {
+    try {
+      return await _method.invokeMethod<String>('logFilePath');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Recent sanitized core logs (native + sing-box), safe to copy/share.
+  Future<String> fetchLogs() async {
+    try {
+      final raw = await _method.invokeMethod<String>('logs') ?? '';
+      return sanitizeLog(raw);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> clearLogs() async {
+    try {
+      await _method.invokeMethod('clearLogs');
+    } catch (_) {}
+  }
+
+  Future<String?> lastError() async {
+    try {
+      final e = await _method.invokeMethod<String>('lastError');
+      return e == null ? null : sanitizeLog(e);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Strip credentials/tokens/UUIDs/node addresses from log text before
+/// showing or copying it. Native side sanitizes too; this is belt and
+/// braces for anything that reaches Dart.
+String sanitizeLog(String raw) {
+  var s = raw;
+  s = s.replaceAll(RegExp(r'Bearer\s+\S+', caseSensitive: false), 'Bearer ***');
+  s = s.replaceAllMapped(
+    RegExp(
+      r'(password|passwd|token|secret|credential|uuid|public_key|short_id|pbk|sid|authorization)(\s*[:=]\s*|\s+)(\S+)',
+      caseSensitive: false,
+    ),
+    (m) => '${m[1]}${m[2]}***',
+  );
+  s = s.replaceAll(
+    RegExp(
+      r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',
+    ),
+    '***uuid***',
+  );
+  s = s.replaceAllMapped(RegExp(r'\b(\d{1,3}\.){3}\d{1,3}\b'), (m) {
+    final ip = m[0]!;
+    final keep =
+        ip.startsWith('127.') ||
+        ip.startsWith('172.19.') ||
+        ip.startsWith('198.18.') ||
+        ip.startsWith('198.19.') ||
+        ip == '0.0.0.0' ||
+        ip == '8.8.8.8' ||
+        ip == '223.5.5.5';
+    return keep ? ip : '***ip***';
+  });
+  s = s.replaceAllMapped(RegExp(r'[A-Za-z0-9_\-+/=]{32,}'), (m) {
+    final v = m[0]!;
+    final mixed =
+        v.contains(RegExp(r'[0-9]')) && v.contains(RegExp(r'[A-Za-z]'));
+    return mixed ? '***' : v;
+  });
+  return s;
 }
 
 class CoreException implements Exception {

@@ -81,8 +81,8 @@ class SingBoxConfig {
   }
 
   /// [ruleSetDir] — directory holding bundled geoip-cn.srs / geosite-cn.srs
-  /// (extracted from app assets on first run). When null, remote rule-sets
-  /// are used and downloaded through the proxy.
+  /// (extracted from app assets on first run). When null, CN rule-sets are
+  /// omitted (never downloaded at core start).
   /// [perAppMode]/[perAppPackages] — Android per-app proxy (include list);
   /// empty = all apps.
   static Map<String, dynamic> build({
@@ -90,6 +90,7 @@ class SingBoxConfig {
     required RouteMode mode,
     required String clashSecret,
     String? ruleSetDir,
+    String? logPath,
     List<String> includePackages = const [],
     List<String> excludePackages = const [],
     bool ipv6 = true,
@@ -98,6 +99,10 @@ class SingBoxConfig {
       throw ArgumentError('no nodes');
     }
     final names = nodes.map((n) => n.name).toList();
+    // Only use CN rule-sets when the bundled local files are present.
+    // Downloading remote rule-sets through the proxy during core start
+    // can stall/fail first connect, so never do that implicitly.
+    final hasRuleSets = mode == RouteMode.rule && ruleSetDir != null;
 
     final dnsServers = <Map<String, dynamic>>[
       {
@@ -117,8 +122,7 @@ class SingBoxConfig {
     ];
 
     final dnsRules = <Map<String, dynamic>>[
-      if (mode == RouteMode.rule)
-        {'rule_set': 'geosite-cn', 'server': 'direct-dns'},
+      if (hasRuleSets) {'rule_set': 'geosite-cn', 'server': 'direct-dns'},
       if (mode != RouteMode.direct)
         {
           'query_type': ['A', 'AAAA'],
@@ -126,28 +130,18 @@ class SingBoxConfig {
         },
     ];
 
-    Map<String, dynamic> ruleSet(String tag) => ruleSetDir != null
-        ? {
-            'type': 'local',
-            'tag': tag,
-            'format': 'binary',
-            'path': '$ruleSetDir/$tag.srs',
-          }
-        : {
-            'type': 'remote',
-            'tag': tag,
-            'format': 'binary',
-            'url':
-                'https://raw.githubusercontent.com/SagerNet/sing-${tag.split('-').first}/rule-set/$tag.srs',
-            'download_detour': selectorTag,
-            'update_interval': '7d',
-          };
+    Map<String, dynamic> ruleSet(String tag) => {
+      'type': 'local',
+      'tag': tag,
+      'format': 'binary',
+      'path': '$ruleSetDir/$tag.srs',
+    };
 
     final routeRules = <Map<String, dynamic>>[
       {'action': 'sniff'},
       {'protocol': 'dns', 'action': 'hijack-dns'},
       {'ip_is_private': true, 'outbound': 'direct'},
-      if (mode == RouteMode.rule)
+      if (hasRuleSets)
         {
           'rule_set': ['geoip-cn', 'geosite-cn'],
           'outbound': 'direct',
@@ -155,7 +149,11 @@ class SingBoxConfig {
     ];
 
     return {
-      'log': {'level': 'info', 'timestamp': true},
+      'log': {
+        'level': 'info',
+        'timestamp': true,
+        'output': ?logPath,
+      },
       'dns': {
         'servers': dnsServers,
         'rules': dnsRules,
@@ -199,7 +197,7 @@ class SingBoxConfig {
       ],
       'route': {
         'rules': routeRules,
-        if (mode == RouteMode.rule)
+        if (hasRuleSets)
           'rule_set': [ruleSet('geoip-cn'), ruleSet('geosite-cn')],
         'final': switch (mode) {
           RouteMode.direct => 'direct',
@@ -223,6 +221,7 @@ class SingBoxConfig {
     required RouteMode mode,
     required String clashSecret,
     String? ruleSetDir,
+    String? logPath,
     List<String> includePackages = const [],
     List<String> excludePackages = const [],
     bool ipv6 = true,
@@ -232,6 +231,7 @@ class SingBoxConfig {
       mode: mode,
       clashSecret: clashSecret,
       ruleSetDir: ruleSetDir,
+      logPath: logPath,
       includePackages: includePackages,
       excludePackages: excludePackages,
       ipv6: ipv6,

@@ -46,6 +46,38 @@ class MainActivity : FlutterActivity() {
                     }
                     "state" -> result.success(VpnState.state)
                     "ruleSetDir" -> result.success(extractRuleSets())
+                    "logs" -> {
+                        CoreLog.init(this)
+                        val coreFile = java.io.File(filesDir, "sing-box-core.log")
+                        val coreTail = try {
+                            if (coreFile.exists()) {
+                                CoreLog.sanitize(
+                                    coreFile.readLines().takeLast(300)
+                                        .joinToString("\n")
+                                )
+                            } else ""
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        result.success(
+                            listOf(CoreLog.readTail(), coreTail)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n--- sing-box core ---\n")
+                        )
+                    }
+                    "clearLogs" -> {
+                        CoreLog.init(this)
+                        CoreLog.clear()
+                        try {
+                            java.io.File(filesDir, "sing-box-core.log").writeText("")
+                        } catch (_: Exception) {
+                        }
+                        result.success(null)
+                    }
+                    "lastError" -> result.success(VpnState.lastError(this))
+                    "logFilePath" -> result.success(
+                        java.io.File(filesDir, "sing-box-core.log").absolutePath
+                    )
                     else -> result.notImplemented()
                 }
             }
@@ -80,6 +112,21 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun prepareVpn(result: MethodChannel.Result) {
+        // NOTE: do not request POST_NOTIFICATIONS at the same time as the
+        // VPN consent dialog — stacking two system dialogs can cancel
+        // the consent result on some OEM ROMs (first-connect failure).
+        val intent = VpnService.prepare(this)
+        if (intent == null) {
+            requestNotificationPermission()
+            result.success(true)
+        } else {
+            pendingVpnResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, 1001)
+        }
+    }
+
+    private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
@@ -89,21 +136,15 @@ class MainActivity : FlutterActivity() {
                 this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002
             )
         }
-        val intent = VpnService.prepare(this)
-        if (intent == null) {
-            result.success(true)
-        } else {
-            pendingVpnResult = result
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, 1001)
-        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 1001) {
-            pendingVpnResult?.success(resultCode == Activity.RESULT_OK)
+            val granted = resultCode == Activity.RESULT_OK
+            if (granted) requestNotificationPermission()
+            pendingVpnResult?.success(granted)
             pendingVpnResult = null
         }
     }
@@ -118,12 +159,22 @@ class MainActivity : FlutterActivity() {
                 assets.open("flutter_assets/assets/rules/$name").use { input ->
                     val bytes = input.readBytes()
                     if (!out.exists() || out.length() != bytes.size.toLong()) {
-                        out.writeBytes(bytes)
+                        val tmp = File(dir, "$name.tmp")
+                        tmp.writeBytes(bytes)
+                        if (!tmp.renameTo(out)) {
+                            out.writeBytes(bytes)
+                            tmp.delete()
+                        }
                     }
                 }
+                check(out.length() > 0) { "empty rule-set $name" }
             }
+            CoreLog.init(this)
+            CoreLog.i("rule-sets ready in ${dir.absolutePath}")
             dir.absolutePath
         } catch (e: Exception) {
+            CoreLog.init(this)
+            CoreLog.e("rule-set extract failed", e)
             null
         }
     }

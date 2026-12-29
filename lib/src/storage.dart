@@ -101,6 +101,11 @@ class Storage {
   String get themeMode => _prefs.getString('theme_mode') ?? 'system';
   Future<void> setThemeMode(String v) => _prefs.setString('theme_mode', v);
 
+  int get dismissedAnnouncementAt =>
+      _prefs.getInt('dismissed_announcement_at') ?? 0;
+  Future<void> setDismissedAnnouncementAt(int v) =>
+      _prefs.setInt('dismissed_announcement_at', v);
+
   List<String> get perAppPackages =>
       _prefs.getStringList('per_app_packages') ?? const [];
   Future<void> setPerAppPackages(List<String> v) =>

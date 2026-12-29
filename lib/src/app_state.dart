@@ -25,6 +25,7 @@ class AppState extends ChangeNotifier {
   Map<String, int?> latency = {};
   bool testingLatency = false;
   ({int up, int down}) sessionTraffic = (up: 0, down: 0);
+  String? lastError;
   String? _clashSecret;
   ClashApi? _clash;
   Timer? _trafficTimer;
@@ -57,8 +58,14 @@ class AppState extends ChangeNotifier {
     await storage.init();
     selectedNode = storage.selectedNode;
     nodes = storage.cachedNodes();
-    core.stateStream.listen((s) {
+    core.stateStream.listen((s) async {
       coreState = s;
+      if (s == CoreState.error) {
+        lastError = await core.lastError() ?? '核心启动失败';
+        notifyListeners();
+      } else if (s == CoreState.running) {
+        lastError = null;
+      }
       if (s == CoreState.running) {
         _startTrafficPolling();
         refreshLatency();
@@ -117,6 +124,10 @@ class AppState extends ChangeNotifier {
       final results = await Future.wait([api.me(t), api.config(t)]);
       me = results[0] as MeInfo;
       nodes = results[1] as List<PortalNode>;
+      if (selectedNode != 'auto' && !nodes.any((n) => n.name == selectedNode)) {
+        selectedNode = 'auto';
+        await storage.setSelectedNode('auto');
+      }
       await storage.cacheNodes(nodes);
       loadError = null;
     } on PortalException catch (e) {
@@ -132,6 +143,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> connect() async {
+    if (transitioning || connected) return;
+    lastError = null;
+    notifyListeners();
     if (nodes.isEmpty) {
       await refresh();
       if (nodes.isEmpty) throw CoreException(loadError ?? '暂无可用节点');
@@ -145,9 +159,16 @@ class AppState extends ChangeNotifier {
       mode: routeMode,
       clashSecret: _clashSecret!,
       ruleSetDir: await core.ruleSetDir(),
+      logPath: await core.logFilePath(),
       includePackages: storage.perAppPackages,
     );
-    await core.start(config);
+    try {
+      await core.start(config);
+    } on CoreException catch (e) {
+      lastError = e.message;
+      notifyListeners();
+      rethrow;
+    }
     // Apply remembered selection once the control plane is up.
     unawaited(_applySelection());
   }
@@ -208,6 +229,23 @@ class AppState extends ChangeNotifier {
       notifyListeners();
     }
   }
+
+  bool get showAnnouncement {
+    final m = me;
+    return m != null &&
+        m.announcement.isNotEmpty &&
+        m.announcementUpdatedAt > storage.dismissedAnnouncementAt;
+  }
+
+  Future<void> dismissAnnouncement() async {
+    final m = me;
+    if (m == null) return;
+    await storage.setDismissedAnnouncementAt(m.announcementUpdatedAt);
+    notifyListeners();
+  }
+
+  Future<String> fetchLogs() => core.fetchLogs();
+  Future<void> clearLogs() => core.clearLogs();
 
   void _startTrafficPolling() {
     _trafficTimer?.cancel();

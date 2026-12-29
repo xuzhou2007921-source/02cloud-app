@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'src/app_state.dart';
@@ -8,14 +9,44 @@ import 'src/core.dart';
 import 'src/models.dart';
 import 'src/portal_api.dart';
 
+const appVersion = '2.0.1';
+
 const _gradient = LinearGradient(
   colors: [Color(0xFF3D7BFF), Color(0xFF7B5CFF)],
   begin: Alignment.topLeft,
   end: Alignment.bottomRight,
 );
 const _accent = Color(0xFF5B6CFF);
+const _green = Color(0xFF22C55E);
+const _amber = Color(0xFFF59E0B);
+const _red = Color(0xFFEF4444);
 
-void main() => runApp(const CloudApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  runApp(const CloudApp());
+}
+
+bool _isDark(BuildContext c) => Theme.of(c).brightness == Brightness.dark;
+Color _surface(BuildContext c) =>
+    _isDark(c) ? const Color(0xFF1B1B28) : Colors.white;
+Color _muted(BuildContext c) => Theme.of(c).colorScheme.onSurfaceVariant;
+
+SystemUiOverlayStyle _overlayStyle(BuildContext c) => SystemUiOverlayStyle(
+  statusBarColor: Colors.transparent,
+  statusBarIconBrightness: _isDark(c) ? Brightness.light : Brightness.dark,
+  systemNavigationBarColor: Colors.transparent,
+  systemNavigationBarDividerColor: Colors.transparent,
+  systemNavigationBarIconBrightness: _isDark(c)
+      ? Brightness.light
+      : Brightness.dark,
+);
+
+void _snack(BuildContext context, String msg) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(msg)));
+}
 
 class CloudApp extends StatefulWidget {
   const CloudApp({super.key});
@@ -33,35 +64,82 @@ class _CloudAppState extends State<CloudApp> {
   }
 
   ThemeData _theme(Brightness b) {
+    final dark = b == Brightness.dark;
     final scheme = ColorScheme.fromSeed(seedColor: _accent, brightness: b);
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
-      scaffoldBackgroundColor: b == Brightness.light
-          ? const Color(0xFFF7F8FC)
-          : const Color(0xFF101018),
+      scaffoldBackgroundColor: dark
+          ? const Color(0xFF101018)
+          : const Color(0xFFF6F7FB),
+      splashFactory: InkSparkle.splashFactory,
       cardTheme: CardThemeData(
         elevation: 0,
-        color: b == Brightness.light ? Colors.white : const Color(0xFF1B1B28),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: .5)),
-        ),
+        color: dark ? const Color(0xFF1B1B28) : Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         margin: EdgeInsets.zero,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: b == Brightness.light
-            ? const Color(0xFFF1F2F8)
-            : const Color(0xFF1E1E2C),
+        fillColor: dark ? const Color(0xFF1E1E2C) : const Color(0xFFF0F1F7),
+        hintStyle: TextStyle(color: scheme.onSurfaceVariant),
+        prefixIconColor: scheme.onSurfaceVariant,
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(16),
           borderSide: BorderSide.none,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: BorderSide.none,
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(16),
+          borderSide: const BorderSide(color: _accent, width: 1.6),
         ),
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 16,
           vertical: 16,
         ),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith(
+          (s) => s.contains(WidgetState.selected) ? Colors.white : null,
+        ),
+        trackColor: WidgetStateProperty.resolveWith(
+          (s) => s.contains(WidgetState.selected) ? _accent : null,
+        ),
+        trackOutlineColor: const WidgetStatePropertyAll(Colors.transparent),
+      ),
+      dialogTheme: DialogThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        backgroundColor: dark ? const Color(0xFF1E1E2C) : Colors.white,
+      ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: dark ? const Color(0xFF1E1E2C) : Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        showDragHandle: true,
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: dark
+            ? const Color(0xFF2A2A3C)
+            : const Color(0xFF23232F),
+        contentTextStyle: const TextStyle(color: Colors.white, fontSize: 14),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        insetPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+      ),
+      dividerTheme: DividerThemeData(
+        color: scheme.outlineVariant.withValues(alpha: dark ? .35 : .55),
+        thickness: .7,
+        space: 1,
+      ),
+      textTheme: const TextTheme(
+        titleLarge: TextStyle(fontSize: 21, fontWeight: FontWeight.w700),
+        titleMedium: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        bodyMedium: TextStyle(fontSize: 14.5, height: 1.35),
+        bodySmall: TextStyle(fontSize: 12.5, height: 1.35),
       ),
     );
   }
@@ -83,7 +161,7 @@ class _CloudAppState extends State<CloudApp> {
           darkTheme: _theme(Brightness.dark),
           themeMode: mode,
           home: !state.ready
-              ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+              ? const _Splash()
               : state.loggedIn
               ? HomeShell(state: state)
               : LoginPage(state: state),
@@ -91,6 +169,191 @@ class _CloudAppState extends State<CloudApp> {
       },
     );
   }
+}
+
+class _Splash extends StatelessWidget {
+  const _Splash();
+  @override
+  Widget build(BuildContext context) {
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _overlayStyle(context),
+      child: Scaffold(
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipOval(
+                child: Image.asset(
+                  'assets/logo.png',
+                  width: 84,
+                  height: 84,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(height: 22),
+              const SizedBox(
+                width: 26,
+                height: 26,
+                child: CircularProgressIndicator(
+                  strokeWidth: 3,
+                  color: _accent,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Soft card: surface + hairline + subtle shadow (no hard outline).
+class _Card extends StatelessWidget {
+  final Widget child;
+  final VoidCallback? onTap;
+  final EdgeInsetsGeometry? padding;
+  final Color? borderColor;
+  final Color? color;
+  const _Card({
+    required this.child,
+    this.onTap,
+    this.padding,
+    this.borderColor,
+    this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _isDark(context);
+    final radius = BorderRadius.circular(20);
+    final inner = padding == null
+        ? child
+        : Padding(padding: padding!, child: child);
+    return Container(
+      decoration: BoxDecoration(
+        color: color ?? _surface(context),
+        borderRadius: radius,
+        border: Border.all(
+          color:
+              borderColor ??
+              (dark
+                  ? Colors.white.withValues(alpha: .06)
+                  : Colors.black.withValues(alpha: .04)),
+          width: borderColor == null ? 1 : 1.4,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .25 : .045),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: onTap == null
+          ? inner
+          : Material(
+              color: Colors.transparent,
+              borderRadius: radius,
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(onTap: onTap, child: inner),
+            ),
+    );
+  }
+}
+
+/// Press-scale feedback (native feel: responds on finger-down).
+class _Pressable extends StatefulWidget {
+  final Widget child;
+  final VoidCallback? onTap;
+  const _Pressable({required this.child, this.onTap});
+  @override
+  State<_Pressable> createState() => _PressableState();
+}
+
+class _PressableState extends State<_Pressable> {
+  bool _down = false;
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: widget.onTap == null
+          ? null
+          : (_) => setState(() => _down = true),
+      onTapUp: widget.onTap == null
+          ? null
+          : (_) => setState(() => _down = false),
+      onTapCancel: () => setState(() => _down = false),
+      onTap: widget.onTap,
+      child: AnimatedScale(
+        scale: _down ? .97 : 1,
+        duration: const Duration(milliseconds: 110),
+        curve: Curves.easeOut,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// Subtle staggered entrance for list items.
+class _FadeIn extends StatelessWidget {
+  final Widget child;
+  final int index;
+  const _FadeIn({required this.child, this.index = 0});
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: Duration(milliseconds: 320 + index * 45),
+      curve: Curves.easeOutCubic,
+      builder: (context, t, child) => Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, 10 * (1 - t)),
+          child: child,
+        ),
+      ),
+      child: child,
+    );
+  }
+}
+
+class _GradientIcon extends StatelessWidget {
+  final IconData icon;
+  final double size;
+  const _GradientIcon(this.icon, {this.size = 40});
+  @override
+  Widget build(BuildContext context) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      gradient: _gradient,
+      borderRadius: BorderRadius.circular(size * .3),
+      boxShadow: [
+        BoxShadow(
+          color: _accent.withValues(alpha: .3),
+          blurRadius: 10,
+          offset: const Offset(0, 4),
+        ),
+      ],
+    ),
+    child: Icon(icon, color: Colors.white, size: size * .54),
+  );
+}
+
+/// Tinted icon square used consistently in 我的 / settings rows.
+class _TintIcon extends StatelessWidget {
+  final IconData icon;
+  const _TintIcon(this.icon);
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 38,
+    height: 38,
+    decoration: BoxDecoration(
+      color: _accent.withValues(alpha: _isDark(context) ? .2 : .11),
+      borderRadius: BorderRadius.circular(11),
+    ),
+    child: Icon(icon, color: _accent, size: 20),
+  );
 }
 
 // ---------------------------------------------------------------- login
@@ -118,6 +381,7 @@ class _LoginPageState extends State<LoginPage> {
       setState(() => _error = '请输入用户名和密码');
       return;
     }
+    FocusScope.of(context).unfocus();
     setState(() => _error = null);
     try {
       await widget.state.login(_user.text, _pass.text);
@@ -129,92 +393,181 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     final s = widget.state;
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    return Scaffold(
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(28, 56, 28, 28),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: ClipOval(
-                  child: Image.asset(
-                    'assets/logo.png',
-                    width: 96,
-                    height: 96,
-                    fit: BoxFit.cover,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 18),
-              const Text(
-                '02 云',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 40, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '登录账号，自动导入订阅',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: muted, fontSize: 15),
-              ),
-              const SizedBox(height: 40),
-              TextField(
-                controller: _user,
-                autocorrect: false,
-                textInputAction: TextInputAction.next,
-                decoration: const InputDecoration(
-                  hintText: '用户名',
-                  prefixIcon: Icon(Icons.person_outline),
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _pass,
-                obscureText: !_showPass,
-                textInputAction: TextInputAction.done,
-                onSubmitted: (_) => _login(),
-                decoration: InputDecoration(
-                  hintText: '密码',
-                  prefixIcon: const Icon(Icons.lock_outline),
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _showPass
-                          ? Icons.visibility_off_outlined
-                          : Icons.visibility_outlined,
+    final error = _error ?? s.loadError;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _overlayStyle(context),
+      child: Scaffold(
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              28,
+              48,
+              28,
+              28 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _FadeIn(
+                  child: Center(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                            color: _accent.withValues(alpha: .25),
+                            blurRadius: 28,
+                            offset: const Offset(0, 10),
+                          ),
+                        ],
+                      ),
+                      child: ClipOval(
+                        child: Image.asset(
+                          'assets/logo.png',
+                          width: 88,
+                          height: 88,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
                     ),
-                    onPressed: () => setState(() => _showPass = !_showPass),
                   ),
                 ),
-              ),
-              if (_error != null || s.loadError != null) ...[
-                const SizedBox(height: 14),
-                Text(
-                  _error ?? s.loadError!,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                const SizedBox(height: 18),
+                const _FadeIn(
+                  index: 1,
+                  child: Text(
+                    '02 云',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 34,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: .5,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _FadeIn(
+                  index: 2,
+                  child: Text(
+                    '登录账号，自动导入订阅',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: _muted(context), fontSize: 14.5),
+                  ),
+                ),
+                const SizedBox(height: 38),
+                _FadeIn(
+                  index: 3,
+                  child: TextField(
+                    controller: _user,
+                    autocorrect: false,
+                    autofillHints: const [AutofillHints.username],
+                    textInputAction: TextInputAction.next,
+                    style: const TextStyle(fontSize: 16),
+                    decoration: const InputDecoration(
+                      hintText: '用户名',
+                      prefixIcon: Icon(Icons.person_outline, size: 21),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 13),
+                _FadeIn(
+                  index: 4,
+                  child: TextField(
+                    controller: _pass,
+                    obscureText: !_showPass,
+                    autofillHints: const [AutofillHints.password],
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _login(),
+                    style: const TextStyle(fontSize: 16),
+                    decoration: InputDecoration(
+                      hintText: '密码',
+                      prefixIcon: const Icon(Icons.lock_outline, size: 21),
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          _showPass
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                          size: 21,
+                        ),
+                        onPressed: () => setState(() => _showPass = !_showPass),
+                      ),
+                    ),
+                  ),
+                ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOut,
+                  child: error == null
+                      ? const SizedBox.shrink()
+                      : Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 11,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _red.withValues(
+                                alpha: _isDark(context) ? .16 : .09,
+                              ),
+                              borderRadius: BorderRadius.circular(13),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.error_outline,
+                                  size: 18,
+                                  color: _red,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    error,
+                                    style: const TextStyle(
+                                      color: _red,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                ),
+                const SizedBox(height: 22),
+                _FadeIn(
+                  index: 5,
+                  child: GradientButton(
+                    label: s.busy ? '登录中…' : '登录',
+                    loading: s.busy,
+                    onPressed: s.busy ? null : _login,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      '还没有账号？',
+                      style: TextStyle(color: _muted(context), fontSize: 14),
+                    ),
+                    TextButton(
+                      onPressed: () => launchUrl(
+                        Uri.parse('https://02yun.top'),
+                        mode: LaunchMode.externalApplication,
+                      ),
+                      child: const Text(
+                        '使用邀请码注册',
+                        style: TextStyle(
+                          color: _accent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
-              const SizedBox(height: 22),
-              GradientButton(
-                label: s.busy ? '登录中…' : '登录',
-                onPressed: s.busy ? null : _login,
-              ),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Text('还没有账号？', style: TextStyle(color: muted)),
-                  TextButton(
-                    onPressed: () => launchUrl(
-                      Uri.parse('https://02yun.top'),
-                      mode: LaunchMode.externalApplication,
-                    ),
-                    child: const Text('使用邀请码注册'),
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -225,38 +578,58 @@ class _LoginPageState extends State<LoginPage> {
 class GradientButton extends StatelessWidget {
   final String label;
   final VoidCallback? onPressed;
-  const GradientButton({super.key, required this.label, this.onPressed});
+  final bool loading;
+  const GradientButton({
+    super.key,
+    required this.label,
+    this.onPressed,
+    this.loading = false,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: _gradient,
-        borderRadius: BorderRadius.circular(28),
-        boxShadow: [
-          BoxShadow(
-            color: _accent.withValues(alpha: .35),
-            blurRadius: 18,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(28),
-          onTap: onPressed,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            child: Text(
-              label,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 17,
-                fontWeight: FontWeight.w600,
+    final enabled = onPressed != null;
+    return _Pressable(
+      onTap: onPressed,
+      child: AnimatedOpacity(
+        opacity: enabled || loading ? 1 : .55,
+        duration: const Duration(milliseconds: 160),
+        child: Container(
+          height: 54,
+          decoration: BoxDecoration(
+            gradient: _gradient,
+            borderRadius: BorderRadius.circular(27),
+            boxShadow: [
+              BoxShadow(
+                color: _accent.withValues(alpha: .35),
+                blurRadius: 18,
+                offset: const Offset(0, 8),
               ),
-            ),
+            ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (loading) ...[
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.4,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -278,37 +651,202 @@ class _HomeShellState extends State<HomeShell> {
   @override
   Widget build(BuildContext context) {
     final s = widget.state;
-    return Scaffold(
-      body: SafeArea(
-        child: IndexedStack(
+    final pages = [
+      _HomeTab(
+        state: s,
+        goNodes: () => setState(() => _tab = 1),
+        goMe: () => setState(() => _tab = 2),
+      ),
+      _NodesTab(state: s),
+      _MeTab(state: s),
+    ];
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _overlayStyle(context),
+      child: Scaffold(
+        body: SafeArea(
+          bottom: false,
+          child: Stack(
+            children: [
+              for (var i = 0; i < pages.length; i++)
+                AnimatedOpacity(
+                  opacity: _tab == i ? 1 : 0,
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOut,
+                  child: IgnorePointer(
+                    ignoring: _tab != i,
+                    child: AnimatedSlide(
+                      offset: _tab == i ? Offset.zero : const Offset(0, .012),
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOut,
+                      child: pages[i],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        bottomNavigationBar: _BottomBar(
           index: _tab,
-          children: [
-            _HomeTab(state: s, goNodes: () => setState(() => _tab = 1)),
-            _NodesTab(state: s),
-            _MeTab(state: s),
-          ],
+          onChanged: (i) => setState(() => _tab = i),
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) => setState(() => _tab = i),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            selectedIcon: Icon(Icons.home),
-            label: '首页',
+    );
+  }
+}
+
+/// Slim mockup-style bottom bar: clean surface, hairline top divider,
+/// compact soft-tinted sliding indicator, brand-colored selected
+/// icon+label, blends into the system gesture area (edge-to-edge).
+class _BottomBar extends StatelessWidget {
+  final int index;
+  final ValueChanged<int> onChanged;
+  const _BottomBar({required this.index, required this.onChanged});
+
+  static const _items = [
+    (Icons.home_outlined, Icons.home, '首页'),
+    (Icons.hub_outlined, Icons.hub, '节点'),
+    (Icons.person_outline, Icons.person, '我的'),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _isDark(context);
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    return Container(
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF171722) : Colors.white,
+        border: Border(
+          top: BorderSide(
+            color: dark
+                ? Colors.white.withValues(alpha: .07)
+                : Colors.black.withValues(alpha: .055),
+            width: .7,
           ),
-          NavigationDestination(
-            icon: Icon(Icons.hub_outlined),
-            selectedIcon: Icon(Icons.hub),
-            label: '节点',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            selectedIcon: Icon(Icons.person),
-            label: '我的',
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: dark ? .3 : .05),
+            blurRadius: 16,
+            offset: const Offset(0, -4),
           ),
         ],
+      ),
+      padding: EdgeInsets.only(bottom: bottomInset > 0 ? bottomInset - 4 : 6),
+      child: SizedBox(
+        height: 58,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final itemW = constraints.maxWidth / _items.length;
+            return Stack(
+              children: [
+                AnimatedPositioned(
+                  duration: const Duration(milliseconds: 280),
+                  curve: Curves.easeOutCubic,
+                  left: itemW * index + (itemW - 56) / 2,
+                  top: 6,
+                  child: Container(
+                    width: 56,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      color: _accent.withValues(alpha: dark ? .24 : .13),
+                      borderRadius: BorderRadius.circular(15),
+                    ),
+                  ),
+                ),
+                Row(
+                  children: [
+                    for (var i = 0; i < _items.length; i++)
+                      Expanded(
+                        child: _BottomBarItem(
+                          icon: _items[i].$1,
+                          selectedIcon: _items[i].$2,
+                          label: _items[i].$3,
+                          selected: index == i,
+                          onTap: () => onChanged(i),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomBarItem extends StatefulWidget {
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  const _BottomBarItem({
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+  @override
+  State<_BottomBarItem> createState() => _BottomBarItemState();
+}
+
+class _BottomBarItemState extends State<_BottomBarItem> {
+  bool _down = false;
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.selected
+        ? _accent
+        : _muted(context).withValues(alpha: .85);
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      label: widget.label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _down = true),
+        onTapUp: (_) => setState(() => _down = false),
+        onTapCancel: () => setState(() => _down = false),
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: _down ? .92 : 1,
+          duration: const Duration(milliseconds: 110),
+          curve: Curves.easeOut,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SizedBox(
+                height: 30,
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  transitionBuilder: (child, anim) =>
+                      ScaleTransition(scale: anim, child: child),
+                  child: Icon(
+                    widget.selected ? widget.selectedIcon : widget.icon,
+                    key: ValueKey(widget.selected),
+                    size: 23,
+                    color: color,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 2),
+              AnimatedDefaultTextStyle(
+                duration: const Duration(milliseconds: 180),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.1,
+                  fontWeight: widget.selected
+                      ? FontWeight.w600
+                      : FontWeight.w500,
+                  color: color,
+                ),
+                child: Text(widget.label),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -318,98 +856,168 @@ class _HomeShellState extends State<HomeShell> {
 class _HomeTab extends StatelessWidget {
   final AppState state;
   final VoidCallback goNodes;
-  const _HomeTab({required this.state, required this.goNodes});
+  final VoidCallback goMe;
+  const _HomeTab({
+    required this.state,
+    required this.goNodes,
+    required this.goMe,
+  });
 
   @override
   Widget build(BuildContext context) {
     final s = state;
     final me = s.me;
     return RefreshIndicator(
+      color: _accent,
       onRefresh: () => s.refresh(),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 28),
         children: [
           Row(
             children: [
               ClipOval(
                 child: Image.asset(
                   'assets/logo.png',
-                  width: 38,
-                  height: 38,
+                  width: 36,
+                  height: 36,
                   fit: BoxFit.cover,
                 ),
               ),
               const SizedBox(width: 10),
               const Text(
                 '02 云',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
               ),
               const Spacer(),
               IconButton(
-                icon: const Icon(Icons.refresh),
+                icon: const Icon(Icons.refresh, size: 21),
                 tooltip: '刷新',
+                color: _muted(context),
                 onPressed: () => s.refresh(),
+              ),
+              _Pressable(
+                onTap: goMe,
+                child: ClipOval(
+                  child: Image.asset(
+                    'assets/logo.png',
+                    width: 34,
+                    height: 34,
+                    fit: BoxFit.cover,
+                  ),
+                ),
               ),
             ],
           ),
-          if (me != null && me.announcement.isNotEmpty) ...[
+          if (s.showAnnouncement) ...[
             const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(Icons.campaign_outlined, color: _accent),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(me.announcement)),
-                  ],
+            _AnnouncementStrip(state: s),
+          ],
+          const SizedBox(height: 30),
+          Center(child: _PowerButton(state: s)),
+          const SizedBox(height: 18),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 240),
+            child: Text(
+              switch (s.coreState) {
+                CoreState.running => '已连接 · ${s.currentNodeLabel}',
+                CoreState.starting => '连接中…',
+                CoreState.stopping => '断开中…',
+                CoreState.error => '连接失败，点按重试',
+                CoreState.stopped => '未连接',
+              },
+              key: ValueKey(s.coreState),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+                color: s.coreState == CoreState.error ? _red : null,
+              ),
+            ),
+          ),
+          if (s.coreState == CoreState.error) ...[
+            const SizedBox(height: 6),
+            Center(
+              child: TextButton.icon(
+                onPressed: () => Navigator.of(context)
+                    .push(MaterialPageRoute(builder: (_) => LogPage(state: s))),
+                icon: const Icon(Icons.article_outlined, size: 16),
+                label: Text(
+                  s.lastError == null || s.lastError!.isEmpty
+                      ? '查看日志'
+                      : '${s.lastError} · 查看日志',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                style: TextButton.styleFrom(
+                  foregroundColor: _red,
+                  textStyle: const TextStyle(fontSize: 13),
                 ),
               ),
             ),
-          ],
-          const SizedBox(height: 28),
-          Center(child: _PowerButton(state: s)),
-          const SizedBox(height: 18),
-          Text(
-            switch (s.coreState) {
-              CoreState.running => '已连接 · ${s.currentNodeLabel}',
-              CoreState.starting => '连接中…',
-              CoreState.stopping => '断开中…',
-              CoreState.error => '连接失败，点按重试',
-              CoreState.stopped => '未连接',
-            },
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 10),
-          Center(child: _LatencyPill(state: s)),
-          if (s.connected) ...[
+          ] else if (s.connected) ...[
             const SizedBox(height: 10),
+            Center(child: _LatencyPill(state: s)),
+            const SizedBox(height: 9),
             Text(
               '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
               textAlign: TextAlign.center,
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
+              style: TextStyle(color: _muted(context), fontSize: 13),
+            ),
+          ] else ...[
+            const SizedBox(height: 8),
+            Text(
+              '点按按钮连接 ${s.currentNodeLabel}',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: _muted(context), fontSize: 13),
             ),
           ],
           const SizedBox(height: 26),
-          if (me != null) _TrafficCard(me: me),
-          const SizedBox(height: 14),
-          Card(
-            child: ListTile(
-              leading: const _GradientIcon(Icons.language),
-              title: const Text('当前节点'),
-              subtitle: Text(s.currentNodeLabel),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
+          if (me != null)
+            _FadeIn(index: 1, child: _TrafficCard(me: me))
+          else
+            const _FadeIn(index: 1, child: _TrafficSkeleton()),
+          const SizedBox(height: 13),
+          _FadeIn(
+            index: 2,
+            child: _Card(
+              onTap: goNodes,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
                 children: [
-                  _LatencyPill(state: s, compact: true),
-                  const Icon(Icons.chevron_right),
+                  const _GradientIcon(Icons.language, size: 40),
+                  const SizedBox(width: 13),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '当前节点',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          s.currentNodeLabel,
+                          style: TextStyle(
+                            color: _muted(context),
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (s.connected) _LatencyPill(state: s, compact: true),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.chevron_right,
+                    size: 20,
+                    color: _muted(context).withValues(alpha: .7),
+                  ),
                 ],
               ),
-              onTap: goNodes,
             ),
           ),
         ],
@@ -418,19 +1026,61 @@ class _HomeTab extends StatelessWidget {
   }
 }
 
-class _GradientIcon extends StatelessWidget {
-  final IconData icon;
-  const _GradientIcon(this.icon);
+class _AnnouncementStrip extends StatelessWidget {
+  final AppState state;
+  const _AnnouncementStrip({required this.state});
   @override
-  Widget build(BuildContext context) => Container(
-    width: 42,
-    height: 42,
-    decoration: BoxDecoration(
-      gradient: _gradient,
-      borderRadius: BorderRadius.circular(12),
-    ),
-    child: Icon(icon, color: Colors.white, size: 22),
-  );
+  Widget build(BuildContext context) {
+    final text = state.me?.announcement ?? '';
+    return Container(
+      decoration: BoxDecoration(
+        color: _accent.withValues(alpha: _isDark(context) ? .16 : .09),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(13, 11, 0, 11),
+            child: Icon(Icons.campaign_outlined, size: 18, color: _accent),
+          ),
+          Expanded(
+            child: InkWell(
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (c) => AlertDialog(
+                  title: const Text('公告'),
+                  content: Text(text),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(c),
+                      child: const Text('知道了'),
+                    ),
+                  ],
+                ),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(9, 10, 4, 10),
+                child: Text(
+                  text,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13, height: 1.35),
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, size: 17),
+            tooltip: '关闭公告',
+            color: _muted(context),
+            visualDensity: VisualDensity.compact,
+            onPressed: () => state.dismissAnnouncement(),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _LatencyPill extends StatelessWidget {
@@ -449,27 +1099,36 @@ class _LatencyPill extends StatelessWidget {
         if (v != null && (ms == null || v < ms)) ms = v;
       }
     }
-    final label = !s.connected
-        ? (compact ? '—' : '连接后测速')
-        : s.testingLatency
+    final label = s.testingLatency
         ? '测速中…'
         : ms == null
-        ? '— ms'
+        ? (compact ? '未测速' : '测速中…')
         : '$ms ms';
+    final color = ms == null
+        ? _muted(context)
+        : ms < 80
+        ? _green
+        : ms < 150
+        ? _amber
+        : _red;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
       decoration: BoxDecoration(
-        color: _accent.withValues(alpha: .12),
+        color: color.withValues(alpha: _isDark(context) ? .18 : .11),
         borderRadius: BorderRadius.circular(20),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(Icons.bolt, size: 15, color: Color(0xFF22C55E)),
+          Icon(Icons.bolt, size: 14, color: color),
           const SizedBox(width: 3),
           Text(
             label,
-            style: const TextStyle(color: _accent, fontWeight: FontWeight.w600),
+            style: TextStyle(
+              color: color,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ],
       ),
@@ -484,80 +1143,160 @@ class _PowerButton extends StatefulWidget {
   State<_PowerButton> createState() => _PowerButtonState();
 }
 
-class _PowerButtonState extends State<_PowerButton> {
+class _PowerButtonState extends State<_PowerButton>
+    with SingleTickerProviderStateMixin {
   bool _pressed = false;
+  late final AnimationController _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
+
+  @override
+  void dispose() {
+    _spin.dispose();
+    super.dispose();
+  }
 
   Future<void> _toggle() async {
     try {
       await widget.state.toggle();
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(e.toString())));
-      }
+      if (mounted) _snack(context, e.toString());
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final s = widget.state;
-    final active = s.connected || s.transitioning;
-    return GestureDetector(
-      onTapDown: (_) => setState(() => _pressed = true),
-      onTapUp: (_) => setState(() => _pressed = false),
-      onTapCancel: () => setState(() => _pressed = false),
-      onTap: _toggle,
-      child: AnimatedScale(
-        scale: _pressed ? .95 : 1,
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
-        child: Container(
-          width: 168,
-          height: 168,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: _accent.withValues(alpha: active ? .25 : .12),
-              width: 14,
-            ),
-          ),
-          child: Container(
-            margin: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: active
-                  ? _gradient
-                  : LinearGradient(
-                      colors: [Colors.grey.shade400, Colors.grey.shade500],
-                    ),
-              boxShadow: [
-                BoxShadow(
-                  color: (active ? _accent : Colors.grey).withValues(
-                    alpha: .45,
+    final connected = s.connected;
+    final transitioning = s.transitioning;
+    final error = s.coreState == CoreState.error;
+    if (transitioning && !_spin.isAnimating) {
+      _spin.repeat();
+    } else if (!transitioning && _spin.isAnimating) {
+      _spin.stop();
+    }
+    final ringColor = error
+        ? _red.withValues(alpha: .22)
+        : _accent.withValues(alpha: connected ? .3 : .16);
+    return Semantics(
+      button: true,
+      label: connected ? '断开连接' : '连接',
+      child: GestureDetector(
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTap: _toggle,
+        child: AnimatedScale(
+          scale: _pressed ? .95 : 1,
+          duration: const Duration(milliseconds: 120),
+          curve: Curves.easeOut,
+          child: SizedBox(
+            width: 164,
+            height: 164,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 350),
+                  curve: Curves.easeOut,
+                  width: 164,
+                  height: 164,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(color: ringColor, width: 13),
                   ),
-                  blurRadius: 32,
-                  offset: const Offset(0, 12),
+                ),
+                if (transitioning)
+                  RotationTransition(
+                    turns: _spin,
+                    child: SizedBox(
+                      width: 164,
+                      height: 164,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 13,
+                        color: _accent.withValues(alpha: .55),
+                        backgroundColor: Colors.transparent,
+                      ),
+                    ),
+                  ),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 350),
+                  curve: Curves.easeOut,
+                  width: 128,
+                  height: 128,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: connected || transitioning ? _gradient : null,
+                    color: connected || transitioning
+                        ? null
+                        : _surface(context),
+                    boxShadow: [
+                      BoxShadow(
+                        color: (error ? _red : _accent).withValues(
+                          alpha: connected ? .45 : .22,
+                        ),
+                        blurRadius: connected ? 36 : 24,
+                        offset: const Offset(0, 12),
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    Icons.power_settings_new,
+                    size: 54,
+                    color: connected || transitioning
+                        ? Colors.white
+                        : error
+                        ? _red
+                        : _accent,
+                  ),
                 ),
               ],
             ),
-            child: s.transitioning
-                ? const Center(
-                    child: SizedBox(
-                      width: 44,
-                      height: 44,
-                      child: CircularProgressIndicator(
-                        color: Colors.white,
-                        strokeWidth: 3.5,
-                      ),
-                    ),
-                  )
-                : const Icon(
-                    Icons.power_settings_new,
-                    color: Colors.white,
-                    size: 58,
-                  ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _TrafficSkeleton extends StatelessWidget {
+  const _TrafficSkeleton();
+  @override
+  Widget build(BuildContext context) {
+    final c = _muted(context).withValues(alpha: .14);
+    Widget bar(double w, double h) => Container(
+      width: w,
+      height: h,
+      decoration: BoxDecoration(
+        color: c,
+        borderRadius: BorderRadius.circular(7),
+      ),
+    );
+    return _Card(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              bar(40, 40),
+              const SizedBox(width: 13),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  bar(64, 13),
+                  const SizedBox(height: 8),
+                  bar(130, 17),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+          bar(double.infinity, 9),
+          const SizedBox(height: 16),
+          bar(180, 13),
+        ],
       ),
     );
   }
@@ -570,7 +1309,6 @@ class _TrafficCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = me.traffic;
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     final expiry = t.expiry;
     final expiryText = expiry == null
         ? '永不过期'
@@ -579,100 +1317,115 @@ class _TrafficCard extends StatelessWidget {
     final remainRatio = t.total <= 0
         ? 1.0
         : (t.remaining / t.total).clamp(0.0, 1.0);
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                const _GradientIcon(Icons.storage),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('剩余流量', style: TextStyle(color: muted)),
-                      const SizedBox(height: 3),
-                      Text(
-                        t.total <= 0
-                            ? '不限流量'
-                            : '${fmtBytes(t.remaining)} / ${fmtBytes(t.total)}',
-                        style: const TextStyle(
-                          fontSize: 19,
+    final lowTraffic = t.total > 0 && remainRatio < .1;
+    return _Card(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const _GradientIcon(Icons.data_usage, size: 40),
+              const SizedBox(width: 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '剩余流量',
+                      style: TextStyle(color: _muted(context), fontSize: 13),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      t.total <= 0
+                          ? '不限流量'
+                          : '${fmtBytes(t.remaining)} / ${fmtBytes(t.total)}',
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: 54,
+                height: 54,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    CircularProgressIndicator(
+                      value: remainRatio,
+                      strokeWidth: 5.5,
+                      strokeCap: StrokeCap.round,
+                      backgroundColor: _accent.withValues(alpha: .13),
+                      color: lowTraffic ? _red : _accent,
+                    ),
+                    Center(
+                      child: Text(
+                        t.total <= 0 ? '∞' : '${(remainRatio * 100).round()}%',
+                        style: TextStyle(
+                          color: lowTraffic ? _red : _accent,
+                          fontSize: t.total <= 0 ? 19 : 13.5,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-                SizedBox(
-                  width: 58,
-                  height: 58,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      CircularProgressIndicator(
-                        value: remainRatio,
-                        strokeWidth: 6,
-                        backgroundColor: _accent.withValues(alpha: .15),
-                        color: _accent,
-                      ),
-                      Center(
-                        child: Text(
-                          t.total <= 0
-                              ? '∞'
-                              : '${(remainRatio * 100).round()}%',
-                          style: const TextStyle(
-                            color: _accent,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: LinearProgressIndicator(
-                value: remainRatio,
-                minHeight: 9,
-                backgroundColor: _accent.withValues(alpha: .15),
-                color: _accent,
               ),
+            ],
+          ),
+          const SizedBox(height: 15),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(
+              value: remainRatio,
+              minHeight: 8,
+              backgroundColor: _accent.withValues(alpha: .13),
+              color: lowTraffic ? _red : _accent,
             ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Icon(Icons.calendar_month_outlined, size: 19, color: muted),
-                const SizedBox(width: 8),
-                Text('到期时间', style: TextStyle(color: muted)),
-                const Spacer(),
-                Text(
-                  expiryText,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Icon(Icons.bar_chart, size: 19, color: muted),
-                const SizedBox(width: 8),
-                Text('今日用量', style: TextStyle(color: muted)),
-                const Spacer(),
-                Text(
-                  '${fmtBytes(me.usageToday)} · 近7天 ${fmtBytes(me.usageLast7)}',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ],
-            ),
-          ],
-        ),
+          ),
+          const SizedBox(height: 14),
+          _InfoRow(
+            icon: Icons.calendar_month_outlined,
+            label: '到期时间',
+            value: expiryText,
+          ),
+          const SizedBox(height: 9),
+          _InfoRow(
+            icon: Icons.bar_chart,
+            label: '今日用量',
+            value:
+                '${fmtBytes(me.usageToday)} · 近7天 ${fmtBytes(me.usageLast7)}',
+          ),
+        ],
       ),
+    );
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+  const _InfoRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Icon(icon, size: 18, color: _muted(context)),
+        const SizedBox(width: 8),
+        Text(label, style: TextStyle(color: _muted(context), fontSize: 13.5)),
+        const Spacer(),
+        Text(
+          value,
+          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+        ),
+      ],
     );
   }
 }
@@ -685,96 +1438,277 @@ class _NodesTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = state;
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '选择节点',
-                    style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 4),
-                  Text('选择最快的节点连接', style: TextStyle(color: muted)),
-                ],
+    final auto = s.selectedNode == 'auto';
+    return RefreshIndicator(
+      color: _accent,
+      onRefresh: () => s.refresh(),
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 28),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '选择节点',
+                      style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '选择最快的节点连接',
+                      style: TextStyle(color: _muted(context), fontSize: 13.5),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            ClipOval(
-              child: Image.asset(
-                'assets/logo.png',
-                width: 44,
-                height: 44,
-                fit: BoxFit.cover,
+              ClipOval(
+                child: Image.asset(
+                  'assets/logo.png',
+                  width: 42,
+                  height: 42,
+                  fit: BoxFit.cover,
+                ),
               ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
-        SegmentedButton<RouteMode>(
-          segments: const [
-            ButtonSegment(value: RouteMode.rule, label: Text('规则')),
-            ButtonSegment(value: RouteMode.global, label: Text('全局')),
-            ButtonSegment(value: RouteMode.direct, label: Text('直连')),
-          ],
-          selected: {s.routeMode},
-          onSelectionChanged: (sel) async {
-            try {
-              await s.setRouteMode(sel.first);
-            } catch (e) {
-              if (context.mounted) {
-                ScaffoldMessenger.of(context)
-                    .showSnackBar(SnackBar(content: Text(e.toString())));
-              }
-            }
-          },
-        ),
-        const SizedBox(height: 18),
-        if (s.nodes.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Text(
-                s.loadError ?? '暂无节点，下拉刷新或重新登录',
-                textAlign: TextAlign.center,
-              ),
-            ),
+            ],
           ),
-        for (final n in s.nodes) ...[
-          _NodeCard(state: s, node: n),
-          const SizedBox(height: 12),
-        ],
-        Card(
-          child: SwitchListTile(
-            secondary: const _GradientIcon(Icons.autorenew),
-            title: const Text(
-              '自动选择最快节点',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-            subtitle: const Text('开启后将自动测速并连接'),
-            value: s.selectedNode == 'auto',
-            onChanged: (v) async {
-              if (v) {
-                await s.selectNode('auto');
-              } else if (s.nodes.isNotEmpty) {
-                await s.selectNode(s.nodes.first.name);
+          const SizedBox(height: 18),
+          _ModeSegmented(
+            value: s.routeMode,
+            onChanged: (mode) async {
+              try {
+                await s.setRouteMode(mode);
+              } catch (e) {
+                if (context.mounted) _snack(context, e.toString());
               }
             },
           ),
-        ),
-        const SizedBox(height: 14),
-        OutlinedButton.icon(
-          onPressed: s.connected && !s.testingLatency
-              ? () => s.refreshLatency()
-              : null,
-          icon: const Icon(Icons.speed),
-          label: Text(s.connected ? '重新测速' : '连接后可测速'),
-        ),
-      ],
+          const SizedBox(height: 16),
+          if (s.nodes.isEmpty)
+            _Card(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+              child: Column(
+                children: [
+                  Icon(
+                    Icons.cloud_off_outlined,
+                    size: 40,
+                    color: _muted(context).withValues(alpha: .6),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    s.loadError ?? '暂无节点',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: _muted(context)),
+                  ),
+                  const SizedBox(height: 14),
+                  OutlinedButton(
+                    onPressed: () => s.refresh(),
+                    child: const Text('重新加载'),
+                  ),
+                ],
+              ),
+            ),
+          for (var i = 0; i < s.nodes.length; i++) ...[
+            _FadeIn(
+              index: i,
+              child: _NodeCard(state: s, node: s.nodes[i]),
+            ),
+            const SizedBox(height: 11),
+          ],
+          _FadeIn(
+            index: s.nodes.length,
+            child: _Card(
+              borderColor: auto ? _accent.withValues(alpha: .55) : null,
+              color: auto
+                  ? _accent.withValues(alpha: _isDark(context) ? .14 : .06)
+                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: Row(
+                children: [
+                  const _GradientIcon(Icons.autorenew, size: 40),
+                  const SizedBox(width: 13),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Text(
+                              '自动选择最快节点',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (auto) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  gradient: _gradient,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: const Text(
+                                  '已启用',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '开启后将自动测速并连接',
+                          style: TextStyle(
+                            color: _muted(context),
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: auto,
+                    onChanged: (v) async {
+                      try {
+                        if (v) {
+                          await s.selectNode('auto');
+                        } else if (s.nodes.isNotEmpty) {
+                          await s.selectNode(s.nodes.first.name);
+                        }
+                      } catch (e) {
+                        if (context.mounted) _snack(context, e.toString());
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          SizedBox(
+            height: 48,
+            child: OutlinedButton.icon(
+              onPressed: s.connected && !s.testingLatency
+                  ? () => s.refreshLatency()
+                  : null,
+              icon: s.testingLatency
+                  ? const SizedBox(
+                      width: 17,
+                      height: 17,
+                      child: CircularProgressIndicator(strokeWidth: 2.2),
+                    )
+                  : const Icon(Icons.speed, size: 19),
+              label: Text(
+                s.testingLatency
+                    ? '测速中…'
+                    : s.connected
+                    ? '重新测速'
+                    : '连接后可测速',
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _accent,
+                side: BorderSide(color: _accent.withValues(alpha: .4)),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(24),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Custom pill segmented control with sliding indicator (mockup style).
+class _ModeSegmented extends StatelessWidget {
+  final RouteMode value;
+  final ValueChanged<RouteMode> onChanged;
+  const _ModeSegmented({required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = _isDark(context);
+    const modes = RouteMode.values;
+    final index = modes.indexOf(value);
+    return Container(
+      height: 46,
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: dark ? const Color(0xFF1E1E2C) : const Color(0xFFECEEF6),
+        borderRadius: BorderRadius.circular(23),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final itemW = constraints.maxWidth / modes.length;
+          return Stack(
+            children: [
+              AnimatedPositioned(
+                duration: const Duration(milliseconds: 260),
+                curve: Curves.easeOutCubic,
+                left: itemW * index,
+                top: 0,
+                bottom: 0,
+                width: itemW,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: dark ? const Color(0xFF2C2C40) : Colors.white,
+                    borderRadius: BorderRadius.circular(19),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: dark ? .3 : .08),
+                        blurRadius: 8,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  for (final m in modes)
+                    Expanded(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => onChanged(m),
+                        child: Center(
+                          child: AnimatedDefaultTextStyle(
+                            duration: const Duration(milliseconds: 200),
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: m == value
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: m == value
+                                  ? (_isDark(context)
+                                        ? Colors.white
+                                        : const Color(0xFF23232F))
+                                  : _muted(context),
+                            ),
+                            child: Text(m.label),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 }
@@ -789,88 +1723,100 @@ class _NodeCard extends StatelessWidget {
     final s = state;
     final selected = s.selectedNode == node.name;
     final ms = s.latency[node.name];
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
-    return Card(
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(
-          color: selected
-              ? _accent.withValues(alpha: .65)
-              : Theme.of(context).colorScheme.outlineVariant
-                    .withValues(alpha: .5),
-          width: selected ? 1.6 : 1,
-        ),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: () async {
-          try {
-            await s.selectNode(node.name);
-          } catch (e) {
-            if (context.mounted) {
-              ScaffoldMessenger.of(context)
-                  .showSnackBar(SnackBar(content: Text(e.toString())));
-            }
-          }
-        },
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-          child: Row(
-            children: [
-              Container(
-                width: 10,
-                height: 10,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: ms == null && s.connected
-                      ? Colors.redAccent
-                      : const Color(0xFF22C55E),
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      node.name,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Singapore · ${node.protocolLabel}',
-                      style: TextStyle(color: muted, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-              _SignalBars(ms: ms),
-              const SizedBox(width: 8),
-              Text(
-                ms == null ? '— ms' : '$ms ms',
-                style: TextStyle(
-                  color: selected ? _accent : muted,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (selected) ...[
-                const SizedBox(width: 10),
-                Container(
-                  width: 26,
-                  height: 26,
-                  decoration: const BoxDecoration(
-                    gradient: _gradient,
-                    shape: BoxShape.circle,
+    final dotColor = !s.connected
+        ? _muted(context).withValues(alpha: .45)
+        : ms != null
+        ? _green
+        : _red;
+    final latencyColor = ms == null
+        ? _muted(context)
+        : ms < 80
+        ? _green
+        : ms < 150
+        ? _amber
+        : _red;
+    return _Card(
+      borderColor: selected ? _accent.withValues(alpha: .6) : null,
+      color: selected
+          ? _accent.withValues(alpha: _isDark(context) ? .14 : .055)
+          : null,
+      onTap: () async {
+        try {
+          await s.selectNode(node.name);
+        } catch (e) {
+          if (context.mounted) _snack(context, e.toString());
+        }
+      },
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Row(
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 250),
+            width: 9,
+            height: 9,
+            decoration: BoxDecoration(shape: BoxShape.circle, color: dotColor),
+          ),
+          const SizedBox(width: 13),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  node.name,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
                   ),
-                  child: const Icon(Icons.check, color: Colors.white, size: 16),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Singapore · ${node.protocolLabel}',
+                  style: TextStyle(color: _muted(context), fontSize: 12.5),
                 ),
               ],
-            ],
+            ),
           ),
-        ),
+          _SignalBars(ms: ms, color: latencyColor),
+          const SizedBox(width: 8),
+          SizedBox(
+            width: 52,
+            child: Text(
+              s.testingLatency && ms == null
+                  ? '测速中'
+                  : ms == null
+                  ? '未测速'
+                  : '$ms ms',
+              textAlign: TextAlign.right,
+              style: TextStyle(
+                color: latencyColor,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+            child: selected
+                ? Padding(
+                    padding: const EdgeInsets.only(left: 10),
+                    child: Container(
+                      width: 25,
+                      height: 25,
+                      decoration: const BoxDecoration(
+                        gradient: _gradient,
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(
+                        Icons.check,
+                        color: Colors.white,
+                        size: 15,
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ],
       ),
     );
   }
@@ -878,7 +1824,8 @@ class _NodeCard extends StatelessWidget {
 
 class _SignalBars extends StatelessWidget {
   final int? ms;
-  const _SignalBars({required this.ms});
+  final Color color;
+  const _SignalBars({required this.ms, required this.color});
   @override
   Widget build(BuildContext context) {
     final level = ms == null
@@ -894,12 +1841,15 @@ class _SignalBars extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         for (var i = 1; i <= 4; i++)
-          Container(
-            width: 4,
-            height: 5.0 + i * 3,
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 250),
+            width: 3.5,
+            height: 4.5 + i * 2.8,
             margin: const EdgeInsets.only(right: 2),
             decoration: BoxDecoration(
-              color: i <= level ? _accent : _accent.withValues(alpha: .18),
+              color: i <= level
+                  ? color
+                  : _muted(context).withValues(alpha: .22),
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -913,22 +1863,41 @@ class _MeTab extends StatelessWidget {
   final AppState state;
   const _MeTab({required this.state});
 
+  String _themeLabel(String m) => switch (m) {
+    'light' => '浅色',
+    'dark' => '深色',
+    _ => '跟随系统',
+  };
+
   @override
   Widget build(BuildContext context) {
     final s = state;
     final me = s.me;
-    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
+    final latest = me?.latestAndroidVersion;
+    final hasUpdate = latest != null && compareVersions(latest, appVersion) > 0;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
       children: [
         Row(
           children: [
-            ClipOval(
-              child: Image.asset(
-                'assets/logo.png',
-                width: 56,
-                height: 56,
-                fit: BoxFit.cover,
+            Container(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: _accent.withValues(alpha: .22),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: ClipOval(
+                child: Image.asset(
+                  'assets/logo.png',
+                  width: 54,
+                  height: 54,
+                  fit: BoxFit.cover,
+                ),
               ),
             ),
             const SizedBox(width: 14),
@@ -938,150 +1907,479 @@ class _MeTab extends StatelessWidget {
                 Text(
                   me?.username ?? s.storage.username ?? '',
                   style: const TextStyle(
-                    fontSize: 21,
+                    fontSize: 20,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
+                const SizedBox(height: 2),
                 Text(
                   me?.isAdmin == true ? '管理员' : '02 云用户',
-                  style: TextStyle(color: muted),
+                  style: TextStyle(color: _muted(context), fontSize: 13.5),
                 ),
               ],
             ),
           ],
         ),
         const SizedBox(height: 22),
-        Card(
-          child: Column(
-            children: [
-              SwitchListTile(
-                secondary: const Icon(Icons.play_circle_outline),
-                title: const Text('打开自动连接'),
-                value: s.storage.autoConnect,
-                onChanged: (v) async {
-                  await s.storage.setAutoConnect(v);
-                  s.poke();
-                },
-              ),
-              const Divider(height: 1, indent: 56),
-              ListTile(
-                leading: const Icon(Icons.brightness_6_outlined),
-                title: const Text('外观'),
-                trailing: DropdownButton<String>(
-                  value: s.storage.themeMode,
-                  underline: const SizedBox.shrink(),
-                  items: const [
-                    DropdownMenuItem(value: 'system', child: Text('跟随系统')),
-                    DropdownMenuItem(value: 'light', child: Text('浅色')),
-                    DropdownMenuItem(value: 'dark', child: Text('深色')),
-                  ],
-                  onChanged: (v) async {
-                    if (v == null) return;
-                    await s.storage.setThemeMode(v);
-                    s.poke();
-                  },
+        _FadeIn(
+          child: _Card(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Column(
+              children: [
+                _SettingRow(
+                  icon: Icons.play_circle_outline,
+                  title: '打开自动连接',
+                  trailing: Switch(
+                    value: s.storage.autoConnect,
+                    onChanged: (v) async {
+                      await s.storage.setAutoConnect(v);
+                      s.poke();
+                    },
+                  ),
                 ),
-              ),
-              const Divider(height: 1, indent: 56),
-              ListTile(
-                leading: const Icon(Icons.language),
-                title: const Text('打开门户'),
-                subtitle: const Text('02yun.top'),
-                trailing: const Icon(Icons.open_in_new, size: 18),
-                onTap: () => launchUrl(
-                  Uri.parse('https://02yun.top'),
-                  mode: LaunchMode.externalApplication,
-                ),
-              ),
-              const Divider(height: 1, indent: 56),
-              ListTile(
-                leading: const Icon(Icons.system_update_outlined),
-                title: const Text('检查更新'),
-                subtitle: Text(
-                  me?.latestAndroidVersion == null
-                      ? '当前版本 2.0.0'
-                      : '当前版本 2.0.0 · 门户最新 ${me!.latestAndroidVersion}',
-                ),
-                onTap: () async {
-                  await s.refresh();
-                  if (context.mounted) {
-                    final latest = s.me?.latestAndroidVersion;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          latest == null || latest == '2.0.0'
-                              ? '已是最新版本'
-                              : '门户有新版本 $latest，请到门户下载',
-                        ),
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.brightness_6_outlined,
+                  title: '外观',
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _themeLabel(s.storage.themeMode),
+                        style: TextStyle(color: _muted(context), fontSize: 14),
                       ),
-                    );
-                  }
-                },
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.info_outline),
-            title: const Text('关于 02 云'),
-            subtitle: const Text('版本 2.0.0 · 核心 sing-box（GPL-3.0）'),
-            onTap: () => showAboutDialog(
-              context: context,
-              applicationName: '02 云',
-              applicationVersion: '2.0.0',
-              applicationIcon: ClipOval(
-                child: Image.asset(
-                  'assets/logo.png',
-                  width: 48,
-                  height: 48,
-                  fit: BoxFit.cover,
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right,
+                        size: 19,
+                        color: _muted(context).withValues(alpha: .7),
+                      ),
+                    ],
+                  ),
+                  onTap: () => _pickAppearance(context, s),
                 ),
-              ),
-              children: const [
-                Text(
-                  '02 云官方客户端，登录账号自动导入订阅。\n\n'
-                  '代理核心：sing-box（https://github.com/SagerNet/sing-box），'
-                  'GPL-3.0 开源协议。本应用源码随门户提供。',
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.language,
+                  title: '打开门户',
+                  subtitle: '02yun.top',
+                  trailing: Icon(
+                    Icons.open_in_new,
+                    size: 17,
+                    color: _muted(context).withValues(alpha: .8),
+                  ),
+                  onTap: () => launchUrl(
+                    Uri.parse('https://02yun.top'),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                ),
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.article_outlined,
+                  title: '查看日志',
+                  subtitle: '连接出问题时复制发给管理员',
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    size: 19,
+                    color: _muted(context).withValues(alpha: .7),
+                  ),
+                  onTap: () => Navigator.of(
+                    context,
+                  ).push(MaterialPageRoute(builder: (_) => LogPage(state: s))),
+                ),
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.system_update_outlined,
+                  title: '检查更新',
+                  subtitle: hasUpdate
+                      ? '当前版本 $appVersion · 门户最新 $latest'
+                      : '当前版本 $appVersion · 已是最新版本',
+                  trailing: hasUpdate
+                      ? Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            gradient: _gradient,
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: const Text(
+                            '有更新',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      : Icon(
+                          Icons.chevron_right,
+                          size: 19,
+                          color: _muted(context).withValues(alpha: .7),
+                        ),
+                  onTap: () async {
+                    await s.refresh();
+                    if (!context.mounted) return;
+                    final l = s.me?.latestAndroidVersion;
+                    if (l != null && compareVersions(l, appVersion) > 0) {
+                      _snack(context, '门户有新版本 $l，请到门户下载');
+                    } else {
+                      _snack(context, '已是最新版本');
+                    }
+                  },
                 ),
               ],
             ),
           ),
         ),
-        const SizedBox(height: 22),
-        OutlinedButton.icon(
-          onPressed: () async {
-            final ok = await showDialog<bool>(
-              context: context,
-              builder: (c) => AlertDialog(
-                title: const Text('退出登录？'),
-                content: const Text('退出后将断开连接，需要重新输入账号密码。'),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(c, false),
-                    child: const Text('取消'),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.pop(c, true),
-                    child: const Text('退出'),
+        const SizedBox(height: 13),
+        _FadeIn(
+          index: 1,
+          child: _Card(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: _SettingRow(
+              icon: Icons.info_outline,
+              title: '关于 02 云',
+              subtitle: '版本 $appVersion · 核心 sing-box（GPL-3.0）',
+              trailing: Icon(
+                Icons.chevron_right,
+                size: 19,
+                color: _muted(context).withValues(alpha: .7),
+              ),
+              onTap: () => _showAbout(context),
+            ),
+          ),
+        ),
+        const SizedBox(height: 20),
+        _FadeIn(
+          index: 2,
+          child: _Pressable(
+            onTap: () => _confirmLogout(context, s),
+            child: Container(
+              height: 52,
+              decoration: BoxDecoration(
+                color: _red.withValues(alpha: _isDark(context) ? .14 : .07),
+                borderRadius: BorderRadius.circular(26),
+              ),
+              child: const Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.logout, size: 19, color: _red),
+                  SizedBox(width: 8),
+                  Text(
+                    '退出登录',
+                    style: TextStyle(
+                      color: _red,
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ],
               ),
-            );
-            if (ok == true) await s.logout();
-          },
-          icon: const Icon(Icons.logout),
-          label: const Text('退出登录'),
-          style: OutlinedButton.styleFrom(
-            foregroundColor: Theme.of(context).colorScheme.error,
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(28),
             ),
           ),
         ),
       ],
+    );
+  }
+
+  Future<void> _pickAppearance(BuildContext context, AppState s) async {
+    const options = [
+      ('system', '跟随系统', Icons.brightness_auto_outlined),
+      ('light', '浅色', Icons.light_mode_outlined),
+      ('dark', '深色', Icons.dark_mode_outlined),
+    ];
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '外观',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              for (final (value, label, icon) in options)
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  leading: _TintIcon(icon),
+                  title: Text(label),
+                  trailing: s.storage.themeMode == value
+                      ? const Icon(Icons.check, color: _accent)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  onTap: () => Navigator.pop(c, value),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked != null) {
+      await s.storage.setThemeMode(picked);
+      s.poke();
+    }
+  }
+
+  void _showAbout(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipOval(
+              child: Image.asset(
+                'assets/logo.png',
+                width: 64,
+                height: 64,
+                fit: BoxFit.cover,
+              ),
+            ),
+            const SizedBox(height: 14),
+            const Text(
+              '02 云',
+              style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '版本 $appVersion',
+              style: TextStyle(color: _muted(c), fontSize: 13),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '02 云官方客户端，登录账号自动导入订阅。\n\n'
+              '代理核心：sing-box（github.com/SagerNet/sing-box），'
+              'GPL-3.0 开源协议。本应用源码随门户提供。',
+              style: TextStyle(color: _muted(c), fontSize: 13.5, height: 1.45),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmLogout(BuildContext context, AppState s) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('退出登录？'),
+        content: const Text('退出后将断开连接，需要重新输入账号密码。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(c, true),
+            style: TextButton.styleFrom(foregroundColor: _red),
+            child: const Text('退出'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await s.logout();
+  }
+}
+
+class _SettingRow extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+  const _SettingRow({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.trailing,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 11),
+      child: Row(
+        children: [
+          _TintIcon(icon),
+          const SizedBox(width: 13),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                if (subtitle != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    style: TextStyle(color: _muted(context), fontSize: 12.5),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+    if (onTap == null) return row;
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(onTap: onTap, child: row),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- logs
+/// Sanitized core logs, copyable for support. Credentials/tokens/node
+/// addresses are stripped natively and again in Dart before display.
+class LogPage extends StatefulWidget {
+  final AppState state;
+  const LogPage({super.key, required this.state});
+  @override
+  State<LogPage> createState() => _LogPageState();
+}
+
+class _LogPageState extends State<LogPage> {
+  String? _logs;
+  final _scroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final logs = await widget.state.fetchLogs();
+    if (!mounted) return;
+    setState(() => _logs = logs);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) {
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final logs = _logs;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _overlayStyle(context),
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          title: const Text(
+            '连接日志',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          ),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.refresh, size: 21),
+              tooltip: '刷新',
+              onPressed: _load,
+            ),
+            IconButton(
+              icon: const Icon(Icons.copy_outlined, size: 20),
+              tooltip: '复制全部',
+              onPressed: logs == null || logs.isEmpty
+                  ? null
+                  : () async {
+                      await Clipboard.setData(ClipboardData(text: logs));
+                      if (context.mounted) _snack(context, '日志已复制');
+                    },
+            ),
+            IconButton(
+              icon: const Icon(Icons.delete_outline, size: 21),
+              tooltip: '清空',
+              onPressed: () async {
+                await widget.state.clearLogs();
+                await _load();
+              },
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 2, 20, 12),
+                child: Text(
+                  '已自动隐藏密码、令牌和节点地址，可放心复制发给管理员排查。',
+                  style: TextStyle(color: _muted(context), fontSize: 12.5),
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: _Card(
+                    padding: const EdgeInsets.all(14),
+                    child: logs == null
+                        ? const Center(
+                            child: CircularProgressIndicator(color: _accent),
+                          )
+                        : logs.isEmpty
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.article_outlined,
+                                  size: 38,
+                                  color: _muted(context).withValues(alpha: .55),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  '暂无日志\n连接一次后再回来看看',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: _muted(context)),
+                                ),
+                              ],
+                            ),
+                          )
+                        : SingleChildScrollView(
+                            controller: _scroll,
+                            child: SelectableText(
+                              logs,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11.5,
+                                height: 1.45,
+                              ),
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

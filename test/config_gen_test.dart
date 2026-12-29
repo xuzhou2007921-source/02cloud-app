@@ -36,6 +36,7 @@ void main() {
       nodes: nodes,
       mode: RouteMode.rule,
       clashSecret: 's3cret',
+      ruleSetDir: '/data/rules',
     );
     final outbounds = (c['outbounds'] as List).cast<Map<String, dynamic>>();
     expect(outbounds.first['type'], 'selector');

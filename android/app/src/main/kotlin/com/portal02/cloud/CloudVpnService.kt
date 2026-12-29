@@ -72,11 +72,12 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 opts.tempPath = ctx.cacheDir.absolutePath
                 opts.fixAndroidStack = true
                 opts.logMaxLines = 3000L
-                opts.appVersion = "2.0.0"
-                opts.appMarketingVersion = "2.0.0"
+                opts.appVersion = "2.0.1"
+                opts.appMarketingVersion = "2.0.1"
                 Libbox.setup(opts)
                 setupDone = true
-                Log.i(TAG, "libbox setup done, core ${Libbox.version()}")
+                CoreLog.init(ctx)
+                CoreLog.i("libbox setup done, core ${Libbox.version()}")
             }
         }
     }
@@ -87,6 +88,20 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        CoreLog.init(this)
+        try {
+            return onStartCommandInner(intent)
+        } catch (e: Exception) {
+            // e.g. foreground-service start rejected: surface as error
+            // state instead of leaving the UI stuck on 连接中.
+            CoreLog.e("onStartCommand failed", e)
+            VpnState.setError(this, e.message ?: "服务启动失败")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+    }
+
+    private fun onStartCommandInner(intent: Intent?): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopCore()
@@ -97,12 +112,19 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val config = intent?.getStringExtra(EXTRA_CONFIG)
                     ?: VpnState.lastConfig(this)
                 if (config.isNullOrEmpty()) {
-                    Log.e(TAG, "start without config")
-                    VpnState.set("error")
+                    CoreLog.e("start without config")
+                    VpnState.setError(this, "没有可用的节点配置")
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startForeground(NOTIFICATION_ID, buildNotification())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(
+                        NOTIFICATION_ID, buildNotification(),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, buildNotification())
+                }
                 Thread({ startCore(config) }, "core-start").start()
             }
         }
@@ -120,31 +142,51 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         super.onDestroy()
     }
 
+    private val coreLock = Any()
+
     private fun startCore(config: String) {
-        try {
-            VpnState.set("starting")
-            ensureSetup(this)
-            val server = commandServer ?: Libbox.newCommandServer(this, this).also {
-                it.start()
-                commandServer = it
+        synchronized(coreLock) {
+            try {
+                CoreLog.i("starting core (config ${config.length} bytes)")
+                VpnState.set("starting")
+                ensureSetup(this)
+                val server = commandServer ?: Libbox.newCommandServer(this, this).also {
+                    it.start()
+                    commandServer = it
+                    CoreLog.i("command server created")
+                }
+                server.startOrReloadService(config, OverrideOptions())
+                VpnState.saveConfig(this, config, true)
+                VpnState.clearError(this)
+                VpnState.set("running")
+                CoreLog.i("core running")
+            } catch (e: Exception) {
+                CoreLog.e("start core failed", e)
+                // Drop the command server so a retry starts from a clean
+                // core instead of reloading into a half-dead instance.
+                try {
+                    commandServer?.closeService()
+                } catch (_: Exception) {
+                }
+                commandServer = null
+                try {
+                    tunFd?.close()
+                } catch (_: Exception) {
+                }
+                tunFd = null
+                VpnState.setError(this, e.message ?: "核心启动失败")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
-            server.startOrReloadService(config, OverrideOptions())
-            VpnState.saveConfig(this, config, true)
-            VpnState.set("running")
-            Log.i(TAG, "core running")
-        } catch (e: Exception) {
-            Log.e(TAG, "start core failed", e)
-            VpnState.set("error")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
         }
     }
 
     private fun stopCore() {
+        CoreLog.i("stopping core")
         try {
             commandServer?.closeService()
         } catch (e: Exception) {
-            Log.w(TAG, "closeService", e)
+            CoreLog.w("closeService: ${e.message}")
         }
         try {
             tunFd?.close()
@@ -288,8 +330,12 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
             }
         }
+        CoreLog.i(
+            "openTun mtu=${options.getMTU()} autoRoute=${options.autoRoute}"
+        )
         val pfd = builder.establish()
             ?: throw Exception("VPN establish failed (permission revoked?)")
+        CoreLog.i("tun established")
         tunFd?.close()
         tunFd = pfd
         return pfd.detachFd()
@@ -479,7 +525,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun setSystemProxyEnabled(enabled: Boolean) {}
     override fun triggerNativeCrash() {}
     override fun writeDebugMessage(message: String) {
-        Log.d(TAG, message)
+        CoreLog.d(message)
     }
     override fun connectSSHAgent(): Int {
         throw Exception("ssh agent not supported")
