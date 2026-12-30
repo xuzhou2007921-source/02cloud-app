@@ -9,6 +9,7 @@ import 'package:cloud/src/models.dart';
 import 'package:cloud/src/portal_api.dart';
 import 'package:cloud/src/storage.dart';
 import 'package:cloud/src/updater.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -250,6 +251,25 @@ Future<({AppState state, Storage storage, List<String> notices})> makeState({
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  // Storage requires the platform secure channel on Windows/Android
+  // (DPAPI/Keystore) and refuses plaintext fallback there. The test
+  // shell has no runner implementing it, so mock a reversible
+  // transform; without this, saveToken throws on Windows CI while
+  // Linux silently takes the plaintext path.
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+    const MethodChannel('com.portal02.cloud/secure'),
+    (call) async {
+      final value = (call.arguments as Map)['value'] as String;
+      return switch (call.method) {
+        'encrypt' => 'enc:$value',
+        'decrypt' =>
+          value.startsWith('enc:') ? value.substring(4) : null,
+        _ => null,
+      };
+    },
+  );
 
   group('latency label / node signature (pure)', () {
     test('never claims 测速中 when no test is running', () {
@@ -667,7 +687,7 @@ void main() {
       );
       final partial = File(
         '${Directory.systemTemp.path}${Platform.pathSeparator}'
-        '02cloud-update-9.9.9.apk',
+        '02cloud-update-9.9.9.${Platform.isWindows ? 'exe' : 'apk'}',
       );
       expect(await partial.exists(), isFalse);
     });

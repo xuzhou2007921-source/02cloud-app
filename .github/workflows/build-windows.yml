@@ -41,10 +41,25 @@ jobs:
           Write-Host "App version: $version"
 
       - name: Analyze and test
+        shell: pwsh
         run: |
           flutter pub get
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           flutter analyze --no-fatal-infos
-          flutter test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter test --reporter expanded 2>&1 | Tee-Object test.log
+          if ($LASTEXITCODE -ne 0) {
+            # Surface failed test names as annotations (job logs need
+            # auth, annotations are visible via the public API).
+            Get-Content test.log |
+              Select-String -Pattern '\[E\]|Some tests failed|StateError|Expected:|Actual:' |
+              Select-Object -First 40 |
+              ForEach-Object {
+                $msg = $_.Line.Trim() -replace '%', '%25'
+                Write-Host "::error::$msg"
+              }
+            exit $LASTEXITCODE
+          }
 
       - name: Fetch sing-box core (official release, checksum pinned)
         shell: pwsh
