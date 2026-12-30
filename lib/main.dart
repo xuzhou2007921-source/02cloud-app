@@ -9,9 +9,10 @@ import 'src/app_state.dart';
 import 'src/core.dart';
 import 'src/models.dart';
 import 'src/portal_api.dart';
+import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.3';
+const appVersion = '2.0.4';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -711,6 +712,226 @@ class GradientButton extends StatelessWidget {
   }
 }
 
+/// 检查更新：有新版就弹框，点「立即更新」在 app 内下载、校验，
+/// 然后交给系统安装（安卓）或运行安装包覆盖安装（Windows）。
+///
+/// [manual] 为 false 时是启动后的静默检查：不刷新、不提示「已是
+/// 最新」，用户点过「暂不更新」的版本不再弹（手动检查仍会弹）。
+/// 服务器下发的 min_version 高于当前版本时强制更新，不能暂缓。
+Future<void> checkForUpdate(
+  BuildContext context,
+  AppState s, {
+  bool manual = true,
+}) async {
+  if (manual) await s.refresh();
+  if (!context.mounted) return;
+  final update = s.me?.updateFor(isWindows: _isWindows);
+  if (update == null || compareVersions(update.version, appVersion) <= 0) {
+    if (manual) _snack(context, '已是最新版本');
+    return;
+  }
+  final forced = update.isForcedFor(appVersion);
+  if (!manual &&
+      !forced &&
+      s.storage.dismissedUpdateVersion == update.version) {
+    return;
+  }
+  if (!update.canInstallInApp) {
+    if (manual || forced) {
+      _snack(context, '有新版本 ${update.version}，打开 02yun.top 登录后下载');
+    }
+    return;
+  }
+  if (_isWindows && !Updater.windowsIsInstalled()) {
+    // 便携版没法在 app 内覆盖，引导去网站下安装版。
+    final go = await showDialog<bool>(
+      context: context,
+      barrierDismissible: !forced,
+      builder: (c) => AlertDialog(
+        title: Text('有新版本 ${update.version}'),
+        content: const Text(
+          '你现在用的是便携版，没法在 app 里直接更新。'
+          '请打开 02yun.top 登录后下载 Windows 安装版，装好以后就能在 app 里点更新了。',
+        ),
+        actions: [
+          if (!forced)
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('暂不更新'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('打开网站'),
+          ),
+        ],
+      ),
+    );
+    if (go == true) {
+      await launchUrl(
+        Uri.parse('https://02yun.top'),
+        mode: LaunchMode.externalApplication,
+      );
+    } else if (!forced) {
+      await s.storage.setDismissedUpdateVersion(update.version);
+    }
+    return;
+  }
+  final sizeText = update.size > 0 ? '，大小 ${fmtBytes(update.size)}' : '';
+  final notes = update.releaseNotes.trim();
+  final go = await showDialog<bool>(
+    context: context,
+    barrierDismissible: !forced,
+    builder: (c) => AlertDialog(
+      title: Text(
+        forced ? '需要更新到 ${update.version}' : '有新版本 ${update.version}',
+      ),
+      content: Text(
+        '${notes.isEmpty ? '' : '$notes\n\n'}'
+        '当前版本 $appVersion$sizeText。点「立即更新」会在 app 里下载并安装，'
+        '你的登录和设置都会保留。'
+        '${forced ? '\n\n这个版本太旧了，更新后才能继续使用。' : ''}',
+      ),
+      actions: [
+        if (!forced)
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('暂不更新'),
+          ),
+        FilledButton(
+          onPressed: () => Navigator.pop(c, true),
+          child: const Text('立即更新'),
+        ),
+      ],
+    ),
+  );
+  if (go != true) {
+    if (!forced) await s.storage.setDismissedUpdateVersion(update.version);
+    return;
+  }
+  if (!context.mounted) return;
+  await _downloadAndInstall(context, s, update);
+}
+
+Future<void> _downloadAndInstall(
+  BuildContext context,
+  AppState s,
+  ClientUpdate update,
+) async {
+  final token = s.token;
+  if (token == null) {
+    _snack(context, '请先登录再更新');
+    return;
+  }
+  if (!_isWindows && !await Updater.androidCanInstall()) {
+    if (!context.mounted) return;
+    final open = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('还差一步'),
+        content: const Text(
+          '安卓需要你先允许 02 云安装更新：点「去打开开关」，'
+          '在系统设置里打开「允许安装未知应用」，然后回来再点一次「检查更新」。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('以后再说'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('去打开开关'),
+          ),
+        ],
+      ),
+    );
+    if (open == true) await Updater.androidOpenInstallSettings();
+    return;
+  }
+  if (!context.mounted) return;
+  final progress = ValueNotifier<(int, int)>((0, update.size));
+  // Download in the background of a progress dialog; the dialog is
+  // closed when the download finishes or fails.
+  final downloadFuture = Updater.download(
+    token,
+    update,
+    onProgress: (received, total) => progress.value = (received, total),
+  );
+  unawaited(
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          title: Text('正在下载 ${update.version}'),
+          content: ValueListenableBuilder<(int, int)>(
+            valueListenable: progress,
+            builder: (_, v, _) {
+              final (received, total) = v;
+              final ratio = total > 0 ? received / total : null;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(value: ratio),
+                  const SizedBox(height: 12),
+                  Text(
+                    total > 0
+                        ? '${fmtBytes(received)} / ${fmtBytes(total)}'
+                              '（${(ratio! * 100).toStringAsFixed(0)}%）'
+                        : '已下载 ${fmtBytes(received)}',
+                  ),
+                  const SizedBox(height: 6),
+                  const Text('下载完会自动校验，校验通过才会安装。'),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    ),
+  );
+  try {
+    final file = await downloadFuture;
+    if (!context.mounted) return;
+    Navigator.of(context, rootNavigator: true).pop(); // progress dialog
+    if (_isWindows) {
+      _snack(context, '下载完成，正在安装，app 会自动重新打开');
+      // Graceful disconnect first: the stop-file makes the elevated
+      // helper stop sing-box itself and release its handles, and the
+      // system proxy is restored, before the installer replaces files.
+      await s.disconnect();
+      await Updater.windowsLaunchInstaller(file);
+      await WindowsPlatform.instance.exitApp();
+    } else {
+      // Package name + newer versionCode + same signing certificate
+      // as this app, on top of the SHA-256 check during download.
+      try {
+        await Updater.androidVerifyApk(file);
+      } catch (_) {
+        try {
+          await file.delete();
+        } catch (_) {}
+        rethrow;
+      }
+      await Updater.androidInstall(file);
+    }
+  } on PortalException catch (e) {
+    if (!context.mounted) return;
+    Navigator.of(context, rootNavigator: true).pop();
+    _snack(context, e.message);
+  } catch (_) {
+    if (!context.mounted) return;
+    Navigator.of(context, rootNavigator: true).pop();
+    _snack(
+      context,
+      '更新失败，请稍后再试。${s.me?.clientConfig.updateFallbackHint ?? ''}',
+    );
+  } finally {
+    progress.dispose();
+  }
+}
+
 // ---------------------------------------------------------------- shell
 class HomeShell extends StatefulWidget {
   final AppState state;
@@ -721,6 +942,18 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tab = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // Silent update check a few seconds after opening (reuses the
+    // /api/client/me data already fetched at login); quiet when the
+    // user already tapped 暂不更新 for this version.
+    Future<void>.delayed(const Duration(seconds: 3), () {
+      if (!mounted || !widget.state.loggedIn) return;
+      checkForUpdate(context, widget.state, manual: false);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2365,15 +2598,24 @@ class _MeTab extends StatelessWidget {
                           size: 19,
                           color: _muted(context).withValues(alpha: .7),
                         ),
+                  onTap: () => checkForUpdate(context, s),
+                ),
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.support_agent_outlined,
+                  title: '联系管理员',
+                  subtitle:
+                      me?.clientConfig.contactHint ??
+                      '遇到问题可联系管理员 QQ：3309259623',
+                  trailing: Icon(
+                    Icons.copy_outlined,
+                    size: 17,
+                    color: _muted(context).withValues(alpha: .8),
+                  ),
                   onTap: () async {
-                    await s.refresh();
-                    if (!context.mounted) return;
-                    final l = s.me?.latestVersion(isWindows: _isWindows);
-                    if (l != null && compareVersions(l, appVersion) > 0) {
-                      _snack(context, '有新版本 $l，打开 02yun.top 登录后下载');
-                    } else {
-                      _snack(context, '已是最新版本');
-                    }
+                    final qq = me?.clientConfig.supportQq ?? '3309259623';
+                    await Clipboard.setData(ClipboardData(text: qq));
+                    if (context.mounted) _snack(context, '已复制管理员 QQ：$qq');
                   },
                 ),
               ],
@@ -2467,9 +2709,8 @@ class _MeTab extends StatelessWidget {
             child: Container(
               height: 52,
               decoration: BoxDecoration(
-                color: _redOf(context).withValues(
-                  alpha: _isDark(context) ? .14 : .07,
-                ),
+                color: _redOf(context)
+                    .withValues(alpha: _isDark(context) ? .14 : .07),
                 borderRadius: BorderRadius.circular(26),
               ),
               child: Row(
@@ -2793,7 +3034,6 @@ class _LogPageState extends State<LogPage> {
     );
   }
 }
-
 
 class _AccountAlertStrip extends StatelessWidget {
   final String message;

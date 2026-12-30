@@ -1,11 +1,11 @@
 ; 02 云 Windows installer (Inno Setup 6).
 ; Per-user install (no admin needed to install; TUN elevation is asked
 ; at connect time via UAC). Built in CI:
-;   ISCC /DMyAppVersion=2.0.3 /DSourceDir=<Release dir> installer\02cloud.iss
+;   ISCC /DMyAppVersion=2.0.4 /DSourceDir=<Release dir> installer\02cloud.iss
 ; Output: installer\Output\02Cloud-<version>-windows-amd64-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.3"
+  #define MyAppVersion "2.0.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\windows\x64\runner\Release"
@@ -57,7 +57,7 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall
 
 [UninstallDelete]
 ; Runtime leftovers in the install dir (user data in %APPDATA%\02Cloud

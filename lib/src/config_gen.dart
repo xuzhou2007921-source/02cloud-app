@@ -30,6 +30,10 @@ enum InboundKind { androidTun, windowsTun, windowsProxy }
 ///   app DNS cannot leak around the tunnel.
 /// - Rule mode: private + geoip-cn/geosite-cn -> direct, rest -> proxy.
 ///   Global: everything -> proxy. Direct: everything -> direct.
+/// - 02yun.top (the 02 云 website + node hostnames) always goes direct,
+///   in every mode: routing it through a node loops back to the same
+///   server, wastes traffic, and makes the website unreachable exactly
+///   when the node is down and the user needs the website.
 /// - Clash API on 127.0.0.1 for selector switching, latency (urltest
 ///   history) and traffic totals — the cross-platform control plane.
 class SingBoxConfig {
@@ -148,6 +152,9 @@ class SingBoxConfig {
     ];
 
     final dnsRules = <Map<String, dynamic>>[
+      // Own domain first: real answers via direct-dns, never fakeip,
+      // so the route rule below can match the domain and go direct.
+      {'domain_suffix': '02yun.top', 'server': 'direct-dns'},
       if (hasRuleSets) {'rule_set': 'geosite-cn', 'server': 'direct-dns'},
       if (mode != RouteMode.direct)
         {
@@ -167,6 +174,7 @@ class SingBoxConfig {
       {'action': 'sniff'},
       {'protocol': 'dns', 'action': 'hijack-dns'},
       {'ip_is_private': true, 'outbound': 'direct'},
+      {'domain_suffix': '02yun.top', 'outbound': 'direct'},
       if (hasRuleSets)
         {
           'rule_set': ['geoip-cn', 'geosite-cn'],

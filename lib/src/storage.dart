@@ -149,6 +149,13 @@ class Storage {
   String get themeMode => _prefs.getString('theme_mode') ?? 'system';
   Future<void> setThemeMode(String v) => _prefs.setString('theme_mode', v);
 
+  /// Update version the user tapped 暂不更新 on; the startup check
+  /// stays quiet for that version (manual check still shows it).
+  String get dismissedUpdateVersion =>
+      _prefs.getString('dismissed_update_version') ?? '';
+  Future<void> setDismissedUpdateVersion(String v) =>
+      _prefs.setString('dismissed_update_version', v);
+
   int get dismissedAnnouncementAt =>
       _prefs.getInt('dismissed_announcement_at') ?? 0;
   Future<void> setDismissedAnnouncementAt(int v) =>

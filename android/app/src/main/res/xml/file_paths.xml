@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paths the in-app updater may hand to the system installer.
+     The downloaded APK lives in the app cache dir (Directory.systemTemp). -->
+<paths>
+    <cache-path name="update_cache" path="." />
+    <files-path name="update_files" path="." />
+</paths>

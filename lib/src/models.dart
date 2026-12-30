@@ -107,6 +107,91 @@ class AccountWarning {
   );
 }
 
+/// One platform's latest official-client build, as reported by
+/// /api/client/me (latest_client). [downloadPath] is a path on
+/// 02yun.top only; [sha256]/[size] let the app verify the download
+/// before installing. Older servers may omit sha256/size (empty/0) —
+/// the app then refuses in-app install and points at the website.
+class ClientUpdate {
+  final String version;
+  final String downloadPath;
+  final String sha256;
+  final int size;
+
+  /// Lowest app version still allowed to run; '' = no forced update.
+  final String minVersion;
+
+  /// Plain-language "what's new" shown in the update dialog.
+  final String releaseNotes;
+  const ClientUpdate({
+    required this.version,
+    required this.downloadPath,
+    this.sha256 = '',
+    this.size = 0,
+    this.minVersion = '',
+    this.releaseNotes = '',
+  });
+
+  factory ClientUpdate.fromJson(Map<String, dynamic> j) => ClientUpdate(
+    version: (j['version'] ?? '') as String,
+    downloadPath: (j['download_path'] ?? '') as String,
+    sha256: ((j['sha256'] ?? '') as String).toLowerCase(),
+    size: (j['size'] as num?)?.toInt() ?? 0,
+    minVersion: (j['min_version'] ?? '') as String,
+    releaseNotes: (j['release_notes'] ?? '') as String,
+  );
+
+  /// True when [current] is below the server-set minimum version and
+  /// the user must update before continuing.
+  bool isForcedFor(String current) =>
+      minVersion.isNotEmpty && compareVersions(current, minVersion) < 0;
+
+  bool get canInstallInApp =>
+      version.isNotEmpty &&
+      downloadPath.startsWith('/downloads/') &&
+      !downloadPath.contains('..') &&
+      sha256.length == 64;
+}
+
+/// Server-delivered display config (/api/client/me client_config):
+/// support contact, announcement and hint texts that can change
+/// without shipping a new build. Every field has a built-in fallback
+/// so older servers (or a missing block) still work.
+class ClientConfig {
+  final String supportQq;
+  final String announcement;
+  final String websiteUrl;
+  final Map<String, String> tips;
+  const ClientConfig({
+    this.supportQq = '3309259623',
+    this.announcement = '',
+    this.websiteUrl = 'https://02yun.top',
+    this.tips = const {},
+  });
+
+  factory ClientConfig.fromJson(Map<String, dynamic> j) {
+    final rawTips = (j['tips'] as Map?) ?? const {};
+    String pick(String key, String fallback) {
+      final v = j[key];
+      return v is String && v.isNotEmpty ? v : fallback;
+    }
+
+    return ClientConfig(
+      supportQq: pick('support_qq', '3309259623'),
+      announcement: pick('announcement', ''),
+      websiteUrl: pick('website_url', 'https://02yun.top'),
+      tips: {
+        for (final e in rawTips.entries)
+          if (e.value is String) e.key.toString(): e.value as String,
+      },
+    );
+  }
+
+  String get contactHint => tips['contact_hint'] ?? '遇到问题可联系管理员 QQ：$supportQq';
+  String get updateFallbackHint =>
+      tips['update_fallback_hint'] ?? '如自动更新失败，请打开 02yun.top 登录后手动下载最新安装包';
+}
+
 class MeInfo {
   final String username;
   final bool isAdmin;
@@ -120,6 +205,9 @@ class MeInfo {
   final List<AccountWarning> warnings;
   final String? latestAndroidVersion;
   final String? latestWindowsVersion;
+  final ClientUpdate? latestAndroid;
+  final ClientUpdate? latestWindows;
+  final ClientConfig clientConfig;
 
   const MeInfo({
     required this.username,
@@ -134,7 +222,13 @@ class MeInfo {
     required this.usageLast7,
     required this.latestAndroidVersion,
     this.latestWindowsVersion,
+    this.latestAndroid,
+    this.latestWindows,
+    this.clientConfig = const ClientConfig(),
   });
+
+  ClientUpdate? updateFor({required bool isWindows}) =>
+      isWindows ? latestWindows : latestAndroid;
 
   String? latestVersion({required bool isWindows}) =>
       isWindows ? latestWindowsVersion : latestAndroidVersion;
@@ -152,11 +246,16 @@ class MeInfo {
         .map((w) => AccountWarning.fromJson(w.cast<String, dynamic>()))
         .where((w) => w.message.isNotEmpty)
         .toList();
+    final clientConfig = ClientConfig.fromJson(
+      ((j['client_config'] as Map?) ?? const {}).cast<String, dynamic>(),
+    );
     return MeInfo(
       username: (user['username'] ?? '') as String,
       isAdmin: user['is_admin'] == true,
       siteName: (j['site_name'] ?? '02 云') as String,
-      announcement: (ann['text'] ?? '') as String,
+      announcement: ((ann['text'] ?? '') as String).isNotEmpty
+          ? (ann['text'] ?? '') as String
+          : clientConfig.announcement,
       announcementUpdatedAt: (ann['updated_at'] as num?)?.toInt() ?? 0,
       traffic: TrafficInfo.fromJson(
         ((j['traffic'] as Map?) ?? const {}).cast<String, dynamic>(),
@@ -167,6 +266,9 @@ class MeInfo {
       usageLast7: (usage['last7_total'] as num?)?.toInt() ?? 0,
       latestAndroidVersion: android['version'] as String?,
       latestWindowsVersion: windows['version'] as String?,
+      latestAndroid: ClientUpdate.fromJson(android.cast<String, dynamic>()),
+      latestWindows: ClientUpdate.fromJson(windows.cast<String, dynamic>()),
+      clientConfig: clientConfig,
     );
   }
 }
