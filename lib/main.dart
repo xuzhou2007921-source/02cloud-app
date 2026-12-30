@@ -12,7 +12,7 @@ import 'src/portal_api.dart';
 import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.4';
+const appVersion = '2.0.5';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -78,6 +78,11 @@ class _CloudAppState extends State<CloudApp> {
   @override
   void initState() {
     super.initState();
+    state.onNotice = (msg) {
+      _messengerKey.currentState
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    };
     state.init();
     if (_isWindows) {
       _traySub = WindowsPlatform.instance.trayActions.listen((action) async {

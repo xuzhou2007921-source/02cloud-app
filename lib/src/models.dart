@@ -157,16 +157,214 @@ class ClientUpdate {
 /// support contact, announcement and hint texts that can change
 /// without shipping a new build. Every field has a built-in fallback
 /// so older servers (or a missing block) still work.
+/// Server-delivered routing domain suffix lists (/api/client/me
+/// client_config.routing). Every domain is defensively sanitized so
+/// malformed server data can never break sing-box config generation,
+/// and [mandatoryDirectDomains] ('02yun.top') is always kept in
+/// [directDomains] and never allowed in [proxyDomains].
+class RoutingRules {
+  static const List<String> mandatoryDirectDomains = ['02yun.top'];
+  static const int maxDomainsPerList = 200;
+
+  static final RegExp _domainRe = RegExp(
+    r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$',
+  );
+  static final RegExp _tldRe = RegExp(
+    r'^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$',
+  );
+
+  final List<String> directDomains;
+  final List<String> proxyDomains;
+  final int rulesVersion;
+
+  const RoutingRules._({
+    required this.directDomains,
+    required this.proxyDomains,
+    required this.rulesVersion,
+  });
+
+  factory RoutingRules.defaults() => const RoutingRules._(
+    directDomains: mandatoryDirectDomains,
+    proxyDomains: [],
+    rulesVersion: 0,
+  );
+
+  static bool isValidDomain(String raw) {
+    final d = raw.trim().toLowerCase();
+    if (d.isEmpty || d.length > 253) return false;
+    if (d.contains('://') ||
+        d.contains('/') ||
+        d.contains(':') ||
+        d.contains('*') ||
+        d.contains(' ')) {
+      return false;
+    }
+    if (!_domainRe.hasMatch(d)) return false;
+    final tld = d.split('.').last;
+    return _tldRe.hasMatch(tld);
+  }
+
+  static List<String> _sanitizeList(
+    Iterable<dynamic> raw, {
+    int max = maxDomainsPerList,
+  }) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in raw) {
+      if (item is! String) continue;
+      final d = item.trim().toLowerCase();
+      if (!isValidDomain(d)) continue;
+      if (seen.add(d)) {
+        out.add(d);
+        if (out.length >= max) break;
+      }
+    }
+    return out;
+  }
+
+  factory RoutingRules.sanitized({
+    Iterable<dynamic> directDomains = const [],
+    Iterable<dynamic> proxyDomains = const [],
+    int rulesVersion = 0,
+  }) {
+    final direct = _sanitizeList(directDomains);
+    for (final must in mandatoryDirectDomains.reversed) {
+      if (!direct.contains(must)) {
+        direct.insert(0, must);
+      }
+    }
+    final cappedDirect = direct.length > maxDomainsPerList
+        ? direct.sublist(0, maxDomainsPerList)
+        : direct;
+    final directSet = cappedDirect.toSet();
+    final proxy = _sanitizeList(
+      proxyDomains,
+    ).where((d) => !directSet.contains(d)).toList(growable: false);
+
+    return RoutingRules._(
+      directDomains: List<String>.unmodifiable(cappedDirect),
+      proxyDomains: List<String>.unmodifiable(proxy),
+      rulesVersion: rulesVersion < 0 ? 0 : rulesVersion,
+    );
+  }
+
+  static RoutingRules? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final j = raw.cast<String, dynamic>();
+    final rawDirect = j['direct_domains'];
+    final rawProxy = j['proxy_domains'];
+    final rawVer = j['rules_version'];
+    if (rawDirect is! List && rawProxy is! List && rawVer is! num) {
+      return null;
+    }
+    return RoutingRules.sanitized(
+      directDomains: rawDirect is List ? rawDirect : const [],
+      proxyDomains: rawProxy is List ? rawProxy : const [],
+      rulesVersion: (rawVer as num?)?.toInt() ?? 0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'direct_domains': directDomains,
+    'proxy_domains': proxyDomains,
+    'rules_version': rulesVersion,
+  };
+
+  bool sameDomainsAs(RoutingRules other) {
+    if (directDomains.length != other.directDomains.length ||
+        proxyDomains.length != other.proxyDomains.length) {
+      return false;
+    }
+    for (var i = 0; i < directDomains.length; i++) {
+      if (directDomains[i] != other.directDomains[i]) return false;
+    }
+    for (var i = 0; i < proxyDomains.length; i++) {
+      if (proxyDomains[i] != other.proxyDomains[i]) return false;
+    }
+    return true;
+  }
+
+  /// True when [incoming] represents a newer or modified server rule set.
+  bool shouldApplyUpdate(RoutingRules incoming) {
+    if (incoming.rulesVersion > rulesVersion) return true;
+    if (incoming.rulesVersion > 0 && !sameDomainsAs(incoming)) return true;
+    return false;
+  }
+}
+
+class RoutingUpdateOutcome {
+  final RoutingRules activeRules;
+  final bool changed;
+  final bool reconnected;
+  final bool rolledBack;
+  final String? notice;
+
+  const RoutingUpdateOutcome({
+    required this.activeRules,
+    required this.changed,
+    this.reconnected = false,
+    this.rolledBack = false,
+    this.notice,
+  });
+}
+
+/// Applies an incoming [RoutingRules] update with local caching and
+/// automatic rollback if reconnecting a live tunnel fails.
+Future<RoutingUpdateOutcome> applyRoutingUpdate({
+  required RoutingRules current,
+  required RoutingRules? incoming,
+  required bool isConnected,
+  required Future<void> Function(RoutingRules rules) saveCache,
+  required Future<void> Function(RoutingRules rules) reconnectWith,
+  bool hasExistingCache = true,
+}) async {
+  if (incoming == null) {
+    return RoutingUpdateOutcome(activeRules: current, changed: false);
+  }
+  if (!current.shouldApplyUpdate(incoming)) {
+    if (!hasExistingCache) {
+      await saveCache(incoming);
+    }
+    return RoutingUpdateOutcome(activeRules: current, changed: false);
+  }
+  await saveCache(incoming);
+  if (!isConnected) {
+    return RoutingUpdateOutcome(activeRules: incoming, changed: true);
+  }
+  try {
+    await reconnectWith(incoming);
+    return RoutingUpdateOutcome(
+      activeRules: incoming,
+      changed: true,
+      reconnected: true,
+      notice: '分流规则已更新到 v${incoming.rulesVersion} 并生效',
+    );
+  } catch (_) {
+    await saveCache(current);
+    try {
+      await reconnectWith(current);
+    } catch (_) {}
+    return RoutingUpdateOutcome(
+      activeRules: current,
+      changed: false,
+      rolledBack: true,
+      notice: '新分流规则应用失败，已自动恢复旧规则',
+    );
+  }
+}
+
 class ClientConfig {
   final String supportQq;
   final String announcement;
   final String websiteUrl;
   final Map<String, String> tips;
+  final RoutingRules? routing;
   const ClientConfig({
     this.supportQq = '3309259623',
     this.announcement = '',
     this.websiteUrl = 'https://02yun.top',
     this.tips = const {},
+    this.routing,
   });
 
   factory ClientConfig.fromJson(Map<String, dynamic> j) {
@@ -184,6 +382,7 @@ class ClientConfig {
         for (final e in rawTips.entries)
           if (e.value is String) e.key.toString(): e.value as String,
       },
+      routing: RoutingRules.tryFromJson(j['routing']),
     );
   }
 

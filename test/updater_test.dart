@@ -147,12 +147,14 @@ void main() {
         );
         final dnsRules = ((c['dns'] as Map)['rules'] as List)
             .cast<Map<String, dynamic>>();
-        expect(dnsRules.first['domain_suffix'], '02yun.top');
+        expect(dnsRules.first['domain_suffix'], contains('02yun.top'));
         expect(dnsRules.first['server'], 'direct-dns');
         final routeRules = ((c['route'] as Map)['rules'] as List)
             .cast<Map<String, dynamic>>();
         final direct = routeRules.where(
-          (r) => r['domain_suffix'] == '02yun.top' && r['outbound'] == 'direct',
+          (r) =>
+              (r['domain_suffix'] as List?)?.contains('02yun.top') == true &&
+              r['outbound'] == 'direct',
         );
         expect(direct, hasLength(1));
       });

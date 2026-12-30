@@ -22,6 +22,10 @@ class AppState extends ChangeNotifier {
   String? token;
   MeInfo? me;
   List<PortalNode> nodes = [];
+  RoutingRules routingRules = RoutingRules.defaults();
+  RoutingRules? _appliedRoutingRules;
+  String? routingNotice;
+  void Function(String message)? onNotice;
   String? loadError;
   bool busy = false;
 
@@ -91,6 +95,7 @@ class AppState extends ChangeNotifier {
     }
     selectedNode = storage.selectedNode;
     nodes = await storage.cachedNodes();
+    routingRules = storage.cachedRoutingRules() ?? RoutingRules.defaults();
     core.stateStream.listen((s) async {
       coreState = s;
       if (s == CoreState.error) {
@@ -174,6 +179,7 @@ class AppState extends ChangeNotifier {
       }
       await storage.cacheNodes(nodes);
       loadError = null;
+      await _applyIncomingRoutingRules(me?.clientConfig.routing);
     } on PortalException catch (e) {
       if (e.isAuth) {
         if (connected || transitioning) {
@@ -224,9 +230,11 @@ class AppState extends ChangeNotifier {
           inbound: plan.inbound,
           mixedPort: plan.mixedPort,
           clashPort: plan.clashPort,
+          routing: routingRules,
         ),
         clashSecret: _clashSecret!,
       );
+      _appliedRoutingRules = routingRules;
       _clash = ClashApi(_clashSecret!, port: core.clashPort);
     } on CoreException catch (e) {
       lastError = e.message;
@@ -272,6 +280,55 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     if (connected && _clash != null) {
       await _clash!.select(name == 'auto' ? SingBoxConfig.autoTag : name);
+    }
+  }
+
+  void _emitNotice(String message) {
+    routingNotice = message;
+    onNotice?.call(message);
+    notifyListeners();
+  }
+
+  Future<void> _reconnectWithRules(RoutingRules nextRules) async {
+    routingRules = nextRules;
+    await disconnect();
+    if (coreState != CoreState.stopped) {
+      await core.stateStream
+          .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
+          .timeout(const Duration(seconds: 6), onTimeout: () => coreState);
+    }
+    await connect();
+  }
+
+  Future<void> _applyIncomingRoutingRules(RoutingRules? incoming) async {
+    if (incoming == null) return;
+    if (_switchingMode) {
+      // Avoid racing with an in-progress mode switch; still cache the latest
+      // rules so the next connect/refresh uses them.
+      if (routingRules.shouldApplyUpdate(incoming)) {
+        routingRules = incoming;
+        await storage.saveRoutingRules(incoming);
+      }
+      return;
+    }
+    final baseline = connected ? (_appliedRoutingRules ?? routingRules) : routingRules;
+    final hasCache = storage.cachedRoutingRules() != null;
+    if (connected) _switchingMode = true;
+    try {
+      final outcome = await applyRoutingUpdate(
+        current: baseline,
+        incoming: incoming,
+        isConnected: connected,
+        hasExistingCache: hasCache,
+        saveCache: storage.saveRoutingRules,
+        reconnectWith: _reconnectWithRules,
+      );
+      routingRules = outcome.activeRules;
+      if (outcome.notice != null) {
+        _emitNotice(outcome.notice!);
+      }
+    } finally {
+      _switchingMode = false;
     }
   }
 

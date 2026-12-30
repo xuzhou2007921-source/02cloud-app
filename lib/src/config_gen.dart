@@ -121,10 +121,14 @@ class SingBoxConfig {
     InboundKind inbound = InboundKind.androidTun,
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
+    RoutingRules? routing,
   }) {
     if (nodes.isEmpty) {
       throw ArgumentError('no nodes');
     }
+    final effectiveRouting = routing ?? RoutingRules.defaults();
+    final directDomains = effectiveRouting.directDomains;
+    final proxyDomains = effectiveRouting.proxyDomains;
     final names = nodes.map((n) => n.name).toList();
     // Only use CN rule-sets when the bundled local files are present.
     // Downloading remote rule-sets through the proxy during core start
@@ -152,9 +156,18 @@ class SingBoxConfig {
     ];
 
     final dnsRules = <Map<String, dynamic>>[
-      // Own domain first: real answers via direct-dns, never fakeip,
-      // so the route rule below can match the domain and go direct.
-      {'domain_suffix': '02yun.top', 'server': 'direct-dns'},
+      // Own domain + server-delivered direct domains first: real answers
+      // via direct-dns, never fakeip, so the route rule below can match
+      // the domain and go direct in both rule and global modes.
+      {'domain_suffix': directDomains, 'server': 'direct-dns'},
+      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
+        {
+          'domain_suffix': proxyDomains,
+          'query_type': ['A', 'AAAA'],
+          'server': 'fakeip',
+        },
+      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
+        {'domain_suffix': proxyDomains, 'server': 'remote'},
       if (hasRuleSets) {'rule_set': 'geosite-cn', 'server': 'direct-dns'},
       if (mode != RouteMode.direct)
         {
@@ -174,7 +187,9 @@ class SingBoxConfig {
       {'action': 'sniff'},
       {'protocol': 'dns', 'action': 'hijack-dns'},
       {'ip_is_private': true, 'outbound': 'direct'},
-      {'domain_suffix': '02yun.top', 'outbound': 'direct'},
+      {'domain_suffix': directDomains, 'outbound': 'direct'},
+      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
+        {'domain_suffix': proxyDomains, 'outbound': selectorTag},
       if (hasRuleSets)
         {
           'rule_set': ['geoip-cn', 'geosite-cn'],
@@ -277,6 +292,7 @@ class SingBoxConfig {
     InboundKind inbound = InboundKind.androidTun,
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
+    RoutingRules? routing,
   }) => jsonEncode(
     build(
       nodes: nodes,
@@ -290,6 +306,7 @@ class SingBoxConfig {
       inbound: inbound,
       mixedPort: mixedPort,
       clashPort: clashPort,
+      routing: routing,
     ),
   );
 }

@@ -175,4 +175,18 @@ class Storage {
   /// Windows: close button minimizes to tray instead of quitting.
   bool get closeToTray => _prefs.getBool('close_to_tray') ?? true;
   Future<void> setCloseToTray(bool v) => _prefs.setBool('close_to_tray', v);
+
+  /// Cached server-delivered routing rules for offline / fetch-failure fallback.
+  RoutingRules? cachedRoutingRules() {
+    final raw = _prefs.getString('routing_rules_cache');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      return RoutingRules.tryFromJson(jsonDecode(raw));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveRoutingRules(RoutingRules rules) =>
+      _prefs.setString('routing_rules_cache', jsonEncode(rules.toJson()));
 }
