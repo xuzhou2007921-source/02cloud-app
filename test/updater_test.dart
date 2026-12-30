@@ -147,8 +147,19 @@ void main() {
         );
         final dnsRules = ((c['dns'] as Map)['rules'] as List)
             .cast<Map<String, dynamic>>();
-        expect(dnsRules.first['domain_suffix'], contains('02yun.top'));
-        expect(dnsRules.first['server'], 'direct-dns');
+        // v2.0.6: direct DNS is evaluate(primary) -> respond on
+        // NOERROR -> route to backup; in direct mode the matcher is
+        // dropped so every query gets the fallback.
+        final evaluate = dnsRules.firstWhere(
+          (r) => r['action'] == 'evaluate' && r['server'] == 'direct-dns',
+        );
+        if (mode != RouteMode.direct) {
+          expect(evaluate['domain_suffix'], contains('02yun.top'));
+        }
+        expect(
+          dnsRules.any((r) => r['server'] == 'direct-dns-backup'),
+          isTrue,
+        );
         final routeRules = ((c['route'] as Map)['rules'] as List)
             .cast<Map<String, dynamic>>();
         final direct = routeRules.where(

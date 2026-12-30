@@ -12,9 +12,20 @@ import 'models.dart';
 /// settings. Password is never stored.
 class Storage {
   static const _secure = MethodChannel('com.portal02.cloud/secure');
-  late final SharedPreferences _prefs;
+  SharedPreferences? _prefs;
 
-  Future<void> init() async => _prefs = await SharedPreferences.getInstance();
+  /// Never throws: a broken prefs store must not wedge the app on the
+  /// splash screen. Every getter below falls back to a default and
+  /// every setter becomes a no-op when [_prefs] is null.
+  Future<void> init() async {
+    try {
+      _prefs = await SharedPreferences.getInstance();
+    } catch (_) {
+      _prefs = null;
+    }
+  }
+
+  bool get available => _prefs != null;
 
   Future<String?> _encrypt(String plain) async {
     try {
@@ -43,31 +54,31 @@ class Storage {
       throw StateError('令牌加密存储失败，请重试');
     }
     if (enc != null) {
-      await _prefs.setString('token_enc', enc);
-      await _prefs.remove('token_plain');
+      await _prefs?.setString('token_enc', enc);
+      await _prefs?.remove('token_plain');
     } else {
-      await _prefs.setString('token_plain', token);
-      await _prefs.remove('token_enc');
+      await _prefs?.setString('token_plain', token);
+      await _prefs?.remove('token_enc');
     }
-    await _prefs.setInt('token_expires_at', expiresAt);
-    await _prefs.setString('username', username);
+    await _prefs?.setInt('token_expires_at', expiresAt);
+    await _prefs?.setString('username', username);
   }
 
   Future<String?> token() async {
-    final exp = _prefs.getInt('token_expires_at') ?? 0;
+    final exp = _prefs?.getInt('token_expires_at') ?? 0;
     if (exp > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp) {
       return null;
     }
-    final enc = _prefs.getString('token_enc');
+    final enc = _prefs?.getString('token_enc');
     if (enc != null) return _decrypt(enc);
-    final plain = _prefs.getString('token_plain');
+    final plain = _prefs?.getString('token_plain');
     if (plain != null && _requireEncryption) {
       // One-time migration from pre-v2.0.3 plaintext fallback: re-encrypt
       // and wipe the plaintext key.
       final migrated = await _encrypt(plain);
-      await _prefs.remove('token_plain');
+      await _prefs?.remove('token_plain');
       if (migrated != null) {
-        await _prefs.setString('token_enc', migrated);
+        await _prefs?.setString('token_enc', migrated);
         return plain;
       }
       return null;
@@ -75,7 +86,24 @@ class Storage {
     return plain;
   }
 
-  String? get username => _prefs.getString('username');
+  String? get username => _prefs?.getString('username');
+
+  /// True when a stored token exists but its expiry has passed. The
+  /// cached nodes/username are kept so a still-running tunnel can be
+  /// preserved while the user logs in again (P1-17).
+  bool get tokenExpired {
+    final exp = _prefs?.getInt('token_expires_at') ?? 0;
+    return exp > 0 && DateTime.now().millisecondsSinceEpoch ~/ 1000 > exp;
+  }
+
+  /// Drop only the auth token (401 / expiry). Username, cached nodes
+  /// and their owner stay, so re-login as the same account can reuse
+  /// them and a live tunnel is not torn down.
+  Future<void> clearAuthToken() async {
+    for (final k in ['token_enc', 'token_plain', 'token_expires_at']) {
+      await _prefs?.remove(k);
+    }
+  }
 
   Future<void> clearLogin() async {
     for (final k in [
@@ -85,100 +113,193 @@ class Storage {
       'username',
       'nodes_cache',
       'nodes_cache_enc',
+      'nodes_cache_at',
+      'nodes_cache_owner',
+      'clash_secret_enc',
+      'clash_secret_plain',
+      'resume_after_update',
       'me_cache',
     ]) {
-      await _prefs.remove(k);
+      await _prefs?.remove(k);
     }
   }
 
-  Future<void> cacheNodes(List<PortalNode> nodes) async {
+  /// When the cached node list was fetched from the server (null for
+  /// legacy caches written before timestamps existed).
+  DateTime? get nodesCacheUpdatedAt {
+    final ms = _prefs?.getInt('nodes_cache_at') ?? 0;
+    return ms <= 0 ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+  }
+
+  /// Account the cached nodes belong to; null for legacy caches.
+  String? get nodesCacheOwner => _prefs?.getString('nodes_cache_owner');
+
+  Future<void> clearNodesCache() async {
+    for (final k in [
+      'nodes_cache',
+      'nodes_cache_enc',
+      'nodes_cache_at',
+      'nodes_cache_owner',
+    ]) {
+      await _prefs?.remove(k);
+    }
+  }
+
+  Future<void> cacheNodes(
+    List<PortalNode> nodes, {
+    String? owner,
+    DateTime? at,
+  }) async {
     final raw = jsonEncode(nodes.map((n) => n.toJson()).toList());
     // Always remove any legacy plaintext cache.
-    await _prefs.remove('nodes_cache');
+    await _prefs?.remove('nodes_cache');
     final enc = await _encrypt(raw);
     if (enc != null) {
-      await _prefs.setString('nodes_cache_enc', enc);
+      await _prefs?.setString('nodes_cache_enc', enc);
     } else if (!_requireEncryption) {
-      await _prefs.setString('nodes_cache', raw);
+      await _prefs?.setString('nodes_cache', raw);
     } else {
-      await _prefs.remove('nodes_cache_enc');
+      await _prefs?.remove('nodes_cache_enc');
     }
+    await _prefs?.setInt(
+      'nodes_cache_at',
+      (at ?? DateTime.now()).millisecondsSinceEpoch,
+    );
+    final o = owner ?? username;
+    if (o != null && o.isNotEmpty) {
+      await _prefs?.setString('nodes_cache_owner', o);
+    }
+  }
+
+  // ------------------------------------------------- clash secret
+  /// Persist the Clash API secret (encrypted, same store as the login
+  /// token) so a restarted app process can take over a VPN/core that
+  /// kept running while the process was dead (P0-3). Returns false
+  /// when encryption is required but unavailable — the secret is then
+  /// kept in memory only and takeover falls back to stop+reconnect.
+  Future<bool> saveClashSecret(String secret) async {
+    final enc = await _encrypt(secret);
+    if (enc != null) {
+      await _prefs?.setString('clash_secret_enc', enc);
+      await _prefs?.remove('clash_secret_plain');
+      return true;
+    }
+    if (_requireEncryption) return false;
+    // Dev/test platforms without a secure store only.
+    await _prefs?.setString('clash_secret_plain', secret);
+    return true;
+  }
+
+  Future<String?> clashSecret() async {
+    final enc = _prefs?.getString('clash_secret_enc');
+    if (enc != null) return _decrypt(enc);
+    if (_requireEncryption) return null;
+    return _prefs?.getString('clash_secret_plain');
+  }
+
+  Future<void> clearClashSecret() async {
+    await _prefs?.remove('clash_secret_enc');
+    await _prefs?.remove('clash_secret_plain');
+  }
+
+  /// Set before handing an update to the system installer while
+  /// connected; the next launch (or return to foreground) reconnects
+  /// automatically once, even if 打开自动连接 is off.
+  bool get resumeAfterUpdate => _prefs?.getBool('resume_after_update') ?? false;
+  Future<void> setResumeAfterUpdate(bool v) async =>
+      _prefs?.setBool('resume_after_update', v);
+
+  static List<PortalNode> _parseNodes(String raw) {
+    final decoded = jsonDecode(raw);
+    if (decoded is! List) return [];
+    final out = <PortalNode>[];
+    for (final e in decoded) {
+      if (e is! Map) continue;
+      try {
+        final n = PortalNode.fromJson(e.cast<String, dynamic>());
+        if (n.name.isNotEmpty && n.host.isNotEmpty) out.add(n);
+      } catch (_) {
+        // One malformed cached entry must not lose the rest.
+      }
+    }
+    return out;
   }
 
   Future<List<PortalNode>> cachedNodes() async {
     try {
-      String? raw;
-      final enc = _prefs.getString('nodes_cache_enc');
+      final enc = _prefs?.getString('nodes_cache_enc');
       if (enc != null) {
-        raw = await _decrypt(enc);
-      } else {
-        final legacy = _prefs.getString('nodes_cache');
-        if (legacy != null) {
-          raw = legacy;
-          final parsed = (jsonDecode(raw) as List)
-              .map(
-                (e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()),
-              )
-              .toList();
-          // Migrate legacy plaintext cache to encrypted storage and delete it.
-          await cacheNodes(parsed);
-          return parsed;
-        }
+        final raw = await _decrypt(enc);
+        return raw == null ? [] : _parseNodes(raw);
       }
-      if (raw == null) return [];
-      return (jsonDecode(raw) as List)
-          .map((e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()))
-          .toList();
+      final legacy = _prefs?.getString('nodes_cache');
+      if (legacy != null) {
+        final parsed = _parseNodes(legacy);
+        // Migrate legacy plaintext cache to encrypted storage and
+        // delete it. Keep any existing timestamp/owner metadata.
+        final knownAt = nodesCacheUpdatedAt;
+        await cacheNodes(parsed, owner: nodesCacheOwner, at: knownAt);
+        if (knownAt == null) {
+          // Legacy cache of unknown age: keep it marked unknown
+          // (shown as 过期) instead of pretending it is fresh.
+          await _prefs?.remove('nodes_cache_at');
+        }
+        return parsed;
+      }
+      return [];
     } catch (_) {
       return [];
     }
   }
 
   RouteMode get routeMode =>
-      RouteModeLabel.fromKey(_prefs.getString('route_mode'));
-  Future<void> setRouteMode(RouteMode m) =>
-      _prefs.setString('route_mode', m.key);
+      RouteModeLabel.fromKey(_prefs?.getString('route_mode'));
+  Future<void> setRouteMode(RouteMode m) async =>
+      _prefs?.setString('route_mode', m.key);
 
-  String get selectedNode => _prefs.getString('selected_node') ?? 'auto';
-  Future<void> setSelectedNode(String name) =>
-      _prefs.setString('selected_node', name);
+  String get selectedNode => _prefs?.getString('selected_node') ?? 'auto';
+  Future<void> setSelectedNode(String name) async =>
+      _prefs?.setString('selected_node', name);
 
-  bool get autoConnect => _prefs.getBool('auto_connect') ?? false;
-  Future<void> setAutoConnect(bool v) => _prefs.setBool('auto_connect', v);
+  bool get autoConnect => _prefs?.getBool('auto_connect') ?? false;
+  Future<void> setAutoConnect(bool v) async =>
+      _prefs?.setBool('auto_connect', v);
 
-  String get themeMode => _prefs.getString('theme_mode') ?? 'system';
-  Future<void> setThemeMode(String v) => _prefs.setString('theme_mode', v);
+  String get themeMode => _prefs?.getString('theme_mode') ?? 'system';
+  Future<void> setThemeMode(String v) async =>
+      _prefs?.setString('theme_mode', v);
 
   /// Update version the user tapped 暂不更新 on; the startup check
   /// stays quiet for that version (manual check still shows it).
   String get dismissedUpdateVersion =>
-      _prefs.getString('dismissed_update_version') ?? '';
-  Future<void> setDismissedUpdateVersion(String v) =>
-      _prefs.setString('dismissed_update_version', v);
+      _prefs?.getString('dismissed_update_version') ?? '';
+  Future<void> setDismissedUpdateVersion(String v) async =>
+      _prefs?.setString('dismissed_update_version', v);
 
   int get dismissedAnnouncementAt =>
-      _prefs.getInt('dismissed_announcement_at') ?? 0;
-  Future<void> setDismissedAnnouncementAt(int v) =>
-      _prefs.setInt('dismissed_announcement_at', v);
+      _prefs?.getInt('dismissed_announcement_at') ?? 0;
+  Future<void> setDismissedAnnouncementAt(int v) async =>
+      _prefs?.setInt('dismissed_announcement_at', v);
 
   List<String> get perAppPackages =>
-      _prefs.getStringList('per_app_packages') ?? const [];
-  Future<void> setPerAppPackages(List<String> v) =>
-      _prefs.setStringList('per_app_packages', v);
+      _prefs?.getStringList('per_app_packages') ?? const [];
+  Future<void> setPerAppPackages(List<String> v) async =>
+      _prefs?.setStringList('per_app_packages', v);
 
   /// Windows connect mode: 'auto' (TUN, fall back to system proxy when
   /// UAC is declined) | 'tun' | 'proxy'.
-  String get winConnectMode => _prefs.getString('win_connect_mode') ?? 'auto';
-  Future<void> setWinConnectMode(String v) =>
-      _prefs.setString('win_connect_mode', v);
+  String get winConnectMode => _prefs?.getString('win_connect_mode') ?? 'auto';
+  Future<void> setWinConnectMode(String v) async =>
+      _prefs?.setString('win_connect_mode', v);
 
   /// Windows: close button minimizes to tray instead of quitting.
-  bool get closeToTray => _prefs.getBool('close_to_tray') ?? true;
-  Future<void> setCloseToTray(bool v) => _prefs.setBool('close_to_tray', v);
+  bool get closeToTray => _prefs?.getBool('close_to_tray') ?? true;
+  Future<void> setCloseToTray(bool v) async =>
+      _prefs?.setBool('close_to_tray', v);
 
   /// Cached server-delivered routing rules for offline / fetch-failure fallback.
   RoutingRules? cachedRoutingRules() {
-    final raw = _prefs.getString('routing_rules_cache');
+    final raw = _prefs?.getString('routing_rules_cache');
     if (raw == null || raw.isEmpty) return null;
     try {
       return RoutingRules.tryFromJson(jsonDecode(raw));
@@ -187,6 +308,6 @@ class Storage {
     }
   }
 
-  Future<void> saveRoutingRules(RoutingRules rules) =>
-      _prefs.setString('routing_rules_cache', jsonEncode(rules.toJson()));
+  Future<void> saveRoutingRules(RoutingRules rules) async =>
+      _prefs?.setString('routing_rules_cache', jsonEncode(rules.toJson()));
 }

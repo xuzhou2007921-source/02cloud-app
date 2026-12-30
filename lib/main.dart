@@ -12,7 +12,7 @@ import 'src/portal_api.dart';
 import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.5';
+const appVersion = '2.0.6';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -78,6 +78,7 @@ class _CloudAppState extends State<CloudApp> {
   @override
   void initState() {
     super.initState();
+    state.appVersion = appVersion;
     state.onNotice = (msg) {
       _messengerKey.currentState
         ?..hideCurrentSnackBar()
@@ -217,11 +218,101 @@ class _CloudAppState extends State<CloudApp> {
           themeMode: mode,
           home: !state.ready
               ? const _Splash()
-              : state.loggedIn
-              ? HomeShell(state: state)
-              : LoginPage(state: state),
+              : !state.loggedIn
+              ? LoginPage(state: state)
+              : _forcedUpdate(state) != null
+              ? _ForcedUpdatePage(state: state, update: _forcedUpdate(state)!)
+              : HomeShell(state: state),
         );
       },
+    );
+  }
+}
+
+/// The update the server demands before this version may keep
+/// being used, or null. When non-null the whole app is blocked
+/// behind [_ForcedUpdatePage] — a real intercept, not a dismissible
+/// dialog (P1-17).
+ClientUpdate? _forcedUpdate(AppState s) {
+  final u = s.me?.updateFor(isWindows: _isWindows);
+  if (u == null) return null;
+  return u.isForcedFor(appVersion) ? u : null;
+}
+
+class _ForcedUpdatePage extends StatelessWidget {
+  final AppState state;
+  final ClientUpdate update;
+  const _ForcedUpdatePage({required this.state, required this.update});
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: _overlayStyle(context),
+        child: Scaffold(
+          body: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(28),
+              child: _DesktopCenter(
+                maxWidth: 420,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: ClipOval(
+                        child: Image.asset(
+                          'assets/logo.png',
+                          width: 84,
+                          height: 84,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 22),
+                    Text(
+                      '需要更新到 ${update.version}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '当前版本 $appVersion 太旧了，更新后才能继续使用。'
+                      '你的登录和设置都会保留。'
+                      '${update.releaseNotes.trim().isEmpty ? '' : '\n\n${update.releaseNotes.trim()}'}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: _muted(context), height: 1.45),
+                    ),
+                    const SizedBox(height: 26),
+                    GradientButton(
+                      label: '立即更新',
+                      onPressed: () =>
+                          checkForUpdate(context, state, manual: true),
+                    ),
+                    const SizedBox(height: 12),
+                    TextButton(
+                      onPressed: () => launchUrl(
+                        Uri.parse('https://02yun.top'),
+                        mode: LaunchMode.externalApplication,
+                      ),
+                      child: const Text('打开 02yun.top 登录后下载'),
+                    ),
+                    if (state.connected)
+                      TextButton(
+                        onPressed: () => state.disconnect(),
+                        child: const Text('断开连接'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -513,6 +604,43 @@ class _LoginPageState extends State<LoginPage> {
                       style: TextStyle(color: _muted(context), fontSize: 14.5),
                     ),
                   ),
+                  if (s.authExpired) ...[
+                    const SizedBox(height: 22),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 11,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _amberOf(context)
+                            .withValues(alpha: _isDark(context) ? .16 : .1),
+                        borderRadius: BorderRadius.circular(13),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            s.connected
+                                ? '登录已过期，连接先保留着。重新登录后会自动恢复，不用断开。'
+                                : '登录已过期，请重新登录。',
+                            style: TextStyle(
+                              color: _amberOf(context),
+                              fontSize: 13.5,
+                              height: 1.4,
+                            ),
+                          ),
+                          if (s.connected)
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: () => s.disconnect(),
+                                child: const Text('断开连接'),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 38),
                   _FadeIn(
                     index: 3,
@@ -732,7 +860,12 @@ Future<void> checkForUpdate(
   if (!context.mounted) return;
   final update = s.me?.updateFor(isWindows: _isWindows);
   if (update == null || compareVersions(update.version, appVersion) <= 0) {
-    if (manual) _snack(context, '已是最新版本');
+    if (manual) {
+      _snack(
+        context,
+        _forcedUpdate(s) != null ? '这个版本太旧了，请打开 02yun.top 登录后下载最新版' : '已是最新版本',
+      );
+    }
     return;
   }
   final forced = update.isForcedFor(appVersion);
@@ -752,23 +885,26 @@ Future<void> checkForUpdate(
     final go = await showDialog<bool>(
       context: context,
       barrierDismissible: !forced,
-      builder: (c) => AlertDialog(
-        title: Text('有新版本 ${update.version}'),
-        content: const Text(
-          '你现在用的是便携版，没法在 app 里直接更新。'
-          '请打开 02yun.top 登录后下载 Windows 安装版，装好以后就能在 app 里点更新了。',
-        ),
-        actions: [
-          if (!forced)
-            TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('暂不更新'),
-            ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('打开网站'),
+      builder: (c) => PopScope(
+        canPop: !forced,
+        child: AlertDialog(
+          title: Text('有新版本 ${update.version}'),
+          content: const Text(
+            '你现在用的是便携版，没法在 app 里直接更新。'
+            '请打开 02yun.top 登录后下载 Windows 安装版，装好以后就能在 app 里点更新了。',
           ),
-        ],
+          actions: [
+            if (!forced)
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('暂不更新'),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('打开网站'),
+            ),
+          ],
+        ),
       ),
     );
     if (go == true) {
@@ -786,27 +922,30 @@ Future<void> checkForUpdate(
   final go = await showDialog<bool>(
     context: context,
     barrierDismissible: !forced,
-    builder: (c) => AlertDialog(
-      title: Text(
-        forced ? '需要更新到 ${update.version}' : '有新版本 ${update.version}',
-      ),
-      content: Text(
-        '${notes.isEmpty ? '' : '$notes\n\n'}'
-        '当前版本 $appVersion$sizeText。点「立即更新」会在 app 里下载并安装，'
-        '你的登录和设置都会保留。'
-        '${forced ? '\n\n这个版本太旧了，更新后才能继续使用。' : ''}',
-      ),
-      actions: [
-        if (!forced)
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('暂不更新'),
-          ),
-        FilledButton(
-          onPressed: () => Navigator.pop(c, true),
-          child: const Text('立即更新'),
+    builder: (c) => PopScope(
+      canPop: !forced,
+      child: AlertDialog(
+        title: Text(
+          forced ? '需要更新到 ${update.version}' : '有新版本 ${update.version}',
         ),
-      ],
+        content: Text(
+          '${notes.isEmpty ? '' : '$notes\n\n'}'
+          '当前版本 $appVersion$sizeText。点「立即更新」会在 app 里下载并安装，'
+          '你的登录和设置都会保留。'
+          '${forced ? '\n\n这个版本太旧了，更新后才能继续使用。' : ''}',
+        ),
+        actions: [
+          if (!forced)
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('暂不更新'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('立即更新'),
+          ),
+        ],
+      ),
     ),
   );
   if (go != true) {
@@ -854,12 +993,14 @@ Future<void> _downloadAndInstall(
   }
   if (!context.mounted) return;
   final progress = ValueNotifier<(int, int)>((0, update.size));
+  final cancel = UpdateDownloadCancel();
   // Download in the background of a progress dialog; the dialog is
   // closed when the download finishes or fails.
   final downloadFuture = Updater.download(
     token,
     update,
     onProgress: (received, total) => progress.value = (received, total),
+    cancel: cancel,
   );
   unawaited(
     showDialog<void>(
@@ -892,6 +1033,9 @@ Future<void> _downloadAndInstall(
               );
             },
           ),
+          actions: [
+            TextButton(onPressed: cancel.cancel, child: const Text('取消下载')),
+          ],
         ),
       ),
     ),
@@ -902,6 +1046,7 @@ Future<void> _downloadAndInstall(
     Navigator.of(context, rootNavigator: true).pop(); // progress dialog
     if (_isWindows) {
       _snack(context, '下载完成，正在安装，app 会自动重新打开');
+      if (s.connected) await s.storage.setResumeAfterUpdate(true);
       // Graceful disconnect first: the stop-file makes the elevated
       // helper stop sing-box itself and release its handles, and the
       // system proxy is restored, before the installer replaces files.
@@ -919,12 +1064,44 @@ Future<void> _downloadAndInstall(
         } catch (_) {}
         rethrow;
       }
+      if (s.connected) {
+        if (!context.mounted) return;
+        final go = await showDialog<bool>(
+          context: context,
+          builder: (c) => AlertDialog(
+            title: const Text('安装时会先断开连接'),
+            content: const Text(
+              '点「开始安装」会先断开当前连接，再打开系统安装界面。'
+              '装好后打开 02 云会自动重新连接；如果取消安装，回来也会自动恢复连接。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('先不更新'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(c, true),
+                child: const Text('开始安装'),
+              ),
+            ],
+          ),
+        );
+        if (go != true) {
+          if (context.mounted) _snack(context, '已取消更新，连接保持不变');
+          return;
+        }
+        await s.storage.setResumeAfterUpdate(true);
+        await s.disconnect();
+      }
       await Updater.androidInstall(file);
     }
   } on PortalException catch (e) {
     if (!context.mounted) return;
     Navigator.of(context, rootNavigator: true).pop();
-    _snack(context, e.message);
+    if (e.isAuth) {
+      await s.markAuthExpired();
+    }
+    if (context.mounted) _snack(context, e.message);
   } catch (_) {
     if (!context.mounted) return;
     Navigator.of(context, rootNavigator: true).pop();
@@ -1114,15 +1291,25 @@ class _SideRail extends StatelessWidget {
                 height: 8,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: s.connected ? _greenOf(context) : _muted(context),
+                  color: s.healthy
+                      ? _greenOf(context)
+                      : s.hasProblem
+                      ? _redOf(context)
+                      : s.connected
+                      ? _amberOf(context)
+                      : _muted(context),
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  s.connected
-                      ? '已连接${s.transportLabel == null ? '' : ' · ${s.transportLabel}'}'
-                      : '未连接',
+                  switch (s.health) {
+                    HealthState.healthy =>
+                      '已连接${s.transportLabel == null ? '' : ' · ${s.transportLabel}'}',
+                    HealthState.problem => '连接异常',
+                    HealthState.checking || HealthState.connecting => '连接中…',
+                    HealthState.disconnected => '未连接',
+                  },
                   style: TextStyle(color: _muted(context), fontSize: 12.5),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1426,27 +1613,38 @@ class _HomeTab extends StatelessWidget {
               ),
             ],
           ],
+          if (s.refreshError != null) ...[
+            const SizedBox(height: 12),
+            _RefreshErrorStrip(state: s),
+          ],
           const SizedBox(height: 30),
           Center(child: _PowerButton(state: s)),
           const SizedBox(height: 18),
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 240),
             child: Text(
-              switch (s.coreState) {
-                CoreState.running =>
+              switch (s.health) {
+                HealthState.healthy =>
                   '已连接 · ${s.currentNodeLabel}'
                       '${_isWindows && s.transportLabel != null ? ' · ${s.transportLabel}' : ''}',
-                CoreState.starting => '连接中…',
-                CoreState.stopping => '断开中…',
-                CoreState.error => '连接失败，点按重试',
-                CoreState.stopped => '未连接',
+                HealthState.checking => '已启动，正在检查节点…',
+                HealthState.problem => '连接异常 · ${s.currentNodeLabel}',
+                HealthState.connecting => '连接中…',
+                HealthState.disconnected =>
+                  s.coreState == CoreState.stopping
+                      ? '断开中…'
+                      : s.coreState == CoreState.error
+                      ? '连接失败，点按重试'
+                      : '未连接',
               },
-              key: ValueKey(s.coreState),
+              key: ValueKey((s.health, s.coreState)),
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
-                color: s.coreState == CoreState.error ? _redOf(context) : null,
+                color: s.coreState == CoreState.error || s.hasProblem
+                    ? _redOf(context)
+                    : null,
               ),
             ),
           ),
@@ -1473,11 +1671,55 @@ class _HomeTab extends StatelessWidget {
           ] else if (s.connected) ...[
             const SizedBox(height: 10),
             Center(child: _LatencyPill(state: s)),
+            if (s.healthMessage != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                s.healthMessage!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: s.hasProblem ? _redOf(context) : _muted(context),
+                  fontSize: 13,
+                ),
+              ),
+            ],
+            if (s.hasProblem) ...[
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () async {
+                      try {
+                        await s.reconnect();
+                      } catch (e) {
+                        if (context.mounted) _snack(context, e.toString());
+                      }
+                    },
+                    icon: const Icon(Icons.refresh, size: 17),
+                    label: const Text('重新连接'),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final switched = await s.switchToBestNode();
+                      if (!switched) goNodes();
+                    },
+                    icon: const Icon(Icons.swap_horiz, size: 17),
+                    label: const Text('换个节点'),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 9),
             Text(
-              '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
+              s.trafficError
+                  ? '本次流量读不到（连接可能异常）'
+                  : '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
               textAlign: TextAlign.center,
-              style: TextStyle(color: _muted(context), fontSize: 13),
+              style: TextStyle(
+                color: s.trafficError ? _amberOf(context) : _muted(context),
+                fontSize: 13,
+              ),
             ),
           ] else ...[
             const SizedBox(height: 8),
@@ -1606,26 +1848,23 @@ class _LatencyPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = state;
-    int? ms;
-    if (s.selectedNode != 'auto') {
-      ms = s.latency[s.selectedNode];
-    } else {
-      for (final v in s.latency.values) {
-        if (v != null && (ms == null || v < ms)) ms = v;
-      }
-    }
-    final label = s.testingLatency
-        ? '测速中…'
-        : ms == null
-        ? (compact ? '未测速' : '测速中…')
-        : '$ms ms';
-    final color = ms == null
-        ? _muted(context)
-        : ms < 80
-        ? _greenOf(context)
-        : ms < 150
-        ? _amberOf(context)
-        : _redOf(context);
+    // Latency of the node actually in use (selector truth), with an
+    // honest label: 测速中 only while a test is really running,
+    // 未测速 / 连不上 / 连接异常 otherwise — never a fake 测速中….
+    final info = s.currentLatency;
+    final label = latencyLabel(info, testing: s.testingLatency);
+    final stale = info?.isStale ?? false;
+    final color = switch (info?.status) {
+      LatencyStatus.ok when stale => _muted(context),
+      LatencyStatus.ok =>
+        info!.ms! < 80
+            ? _greenOf(context)
+            : info.ms! < 150
+            ? _amberOf(context)
+            : _redOf(context),
+      LatencyStatus.timeout || LatencyStatus.interfaceDown => _redOf(context),
+      _ => _muted(context),
+    };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
       decoration: BoxDecoration(
@@ -1638,7 +1877,9 @@ class _LatencyPill extends StatelessWidget {
           Icon(Icons.bolt, size: 14, color: color),
           const SizedBox(width: 3),
           Text(
-            label,
+            stale && info?.status == LatencyStatus.ok && !compact
+                ? '$label · ${info!.testedAt!.hour.toString().padLeft(2, '0')}:${info.testedAt!.minute.toString().padLeft(2, '0')} 测的'
+                : label,
             style: TextStyle(
               color: color,
               fontSize: 12.5,
@@ -1691,8 +1932,8 @@ class _PowerButtonState extends State<_PowerButton>
     } else if (!transitioning && _spin.isAnimating) {
       _spin.stop();
     }
-    final ringColor = error
-        ? _redOf(context).withValues(alpha: .22)
+    final ringColor = error || s.hasProblem
+        ? _redOf(context).withValues(alpha: .3)
         : _accent.withValues(alpha: connected ? .3 : .16);
     return Semantics(
       button: true,
@@ -1761,7 +2002,7 @@ class _PowerButtonState extends State<_PowerButton>
                     size: 54,
                     color: connected || transitioning
                         ? Colors.white
-                        : error
+                        : error || s.hasProblem
                         ? _redOf(context)
                         : _accent,
                   ),
@@ -1996,7 +2237,36 @@ class _NodesTab extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.nodesUpdatedLabel,
+                  style: TextStyle(
+                    color: s.nodesStale ? _amberOf(context) : _muted(context),
+                    fontSize: 12.5,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: s.refreshing ? null : () => s.refresh(),
+                icon: s.refreshing
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 17),
+                label: Text(s.refreshing ? '刷新中…' : '刷新节点'),
+              ),
+            ],
+          ),
+          if (s.refreshError != null) ...[
+            const SizedBox(height: 8),
+            _RefreshErrorStrip(state: s),
+          ],
+          const SizedBox(height: 12),
           _ModeSegmented(
             value: s.routeMode,
             onChanged: (mode) async {
@@ -2241,19 +2511,30 @@ class _NodeCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = state;
     final selected = s.selectedNode == node.name;
-    final ms = s.latency[node.name];
+    final info = s.latencyInfo[node.name];
+    final ms = info?.status == LatencyStatus.ok ? info?.ms : null;
+    // Gray = not tested (or not connected), amber = testing,
+    // green = probed OK, red = probed and failed. A red dot must
+    // never mean merely "no data yet" (P0-4).
     final dotColor = !s.connected
         ? _muted(context).withValues(alpha: .45)
-        : ms != null
-        ? _greenOf(context)
-        : _redOf(context);
-    final latencyColor = ms == null
-        ? _muted(context)
-        : ms < 80
-        ? _greenOf(context)
-        : ms < 150
-        ? _amberOf(context)
-        : _redOf(context);
+        : switch (info?.status) {
+            LatencyStatus.ok => _greenOf(context),
+            LatencyStatus.timeout ||
+            LatencyStatus.interfaceDown => _redOf(context),
+            LatencyStatus.testing => _amberOf(context),
+            _ => _muted(context).withValues(alpha: .45),
+          };
+    final latencyColor = switch (info?.status) {
+      LatencyStatus.ok =>
+        ms! < 80
+            ? _greenOf(context)
+            : ms < 150
+            ? _amberOf(context)
+            : _redOf(context),
+      LatencyStatus.timeout || LatencyStatus.interfaceDown => _redOf(context),
+      _ => _muted(context),
+    };
     return _Card(
       borderColor: selected ? _accent.withValues(alpha: .6) : null,
       color: selected
@@ -2298,13 +2579,11 @@ class _NodeCard extends StatelessWidget {
           _SignalBars(ms: ms, color: latencyColor),
           const SizedBox(width: 8),
           SizedBox(
-            width: 52,
+            width: 68,
             child: Text(
-              s.testingLatency && ms == null
-                  ? '测速中'
-                  : ms == null
+              !s.connected
                   ? '未测速'
-                  : '$ms ms',
+                  : latencyLabel(info, testing: s.testingLatency),
               textAlign: TextAlign.right,
               style: TextStyle(
                 color: latencyColor,
@@ -2920,6 +3199,7 @@ class LogPage extends StatefulWidget {
 
 class _LogPageState extends State<LogPage> {
   String? _logs;
+  String? _error;
   final _scroll = ScrollController();
 
   @override
@@ -2929,9 +3209,20 @@ class _LogPageState extends State<LogPage> {
   }
 
   Future<void> _load() async {
-    final logs = await widget.state.fetchLogs();
-    if (!mounted) return;
-    setState(() => _logs = logs);
+    setState(() => _error = null);
+    try {
+      final logs = await widget.state.fetchLogs();
+      if (!mounted) return;
+      setState(() => _logs = logs);
+    } catch (e) {
+      // Reading failed is not the same as "no logs" (P1-14).
+      if (!mounted) return;
+      setState(() {
+        _logs = null;
+        _error = e.toString();
+      });
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -2960,6 +3251,25 @@ class _LogPageState extends State<LogPage> {
               onPressed: _load,
             ),
             IconButton(
+              icon: const Icon(Icons.download_outlined, size: 20),
+              tooltip: '导出到文件',
+              onPressed: logs == null || logs.isEmpty
+                  ? null
+                  : () async {
+                      try {
+                        final path = await widget.state.exportLogsToFile();
+                        if (context.mounted) {
+                          await Clipboard.setData(ClipboardData(text: path));
+                          if (context.mounted) {
+                            _snack(context, '日志已导出到文件，路径已复制：$path');
+                          }
+                        }
+                      } catch (e) {
+                        if (context.mounted) _snack(context, e.toString());
+                      }
+                    },
+            ),
+            IconButton(
               icon: const Icon(Icons.copy_outlined, size: 20),
               tooltip: '复制全部',
               onPressed: logs == null || logs.isEmpty
@@ -2973,7 +3283,12 @@ class _LogPageState extends State<LogPage> {
               icon: const Icon(Icons.delete_outline, size: 21),
               tooltip: '清空',
               onPressed: () async {
-                await widget.state.clearLogs();
+                try {
+                  await widget.state.clearLogs();
+                } catch (e) {
+                  if (context.mounted) _snack(context, e.toString());
+                  return;
+                }
                 await _load();
               },
             ),
@@ -2995,7 +3310,31 @@ class _LogPageState extends State<LogPage> {
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                   child: _Card(
                     padding: const EdgeInsets.all(14),
-                    child: logs == null
+                    child: _error != null
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.error_outline,
+                                  size: 38,
+                                  color: _redOf(context),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  _error!,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: _redOf(context)),
+                                ),
+                                const SizedBox(height: 12),
+                                OutlinedButton(
+                                  onPressed: _load,
+                                  child: const Text('再试一次'),
+                                ),
+                              ],
+                            ),
+                          )
+                        : logs == null
                         ? const Center(
                             child: CircularProgressIndicator(color: _accent),
                           )
@@ -3035,6 +3374,47 @@ class _LogPageState extends State<LogPage> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Visible refresh failure with a retry button. Stale node data is
+/// never used silently (P0-2).
+class _RefreshErrorStrip extends StatelessWidget {
+  final AppState state;
+  const _RefreshErrorStrip({required this.state});
+
+  @override
+  Widget build(BuildContext context) {
+    final s = state;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: _amberOf(context)
+            .withValues(alpha: _isDark(context) ? .15 : .09),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: _amberOf(context).withValues(alpha: .3)),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_off_outlined, size: 18, color: _amberOf(context)),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              s.refreshError ?? '',
+              style: TextStyle(
+                color: _amberOf(context),
+                fontSize: 13,
+                height: 1.35,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: s.refreshing ? null : () => s.refresh(),
+            child: Text(s.refreshing ? '刷新中…' : '刷新'),
+          ),
+        ],
       ),
     );
   }

@@ -15,7 +15,6 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.BridgeOptions
 import io.nekohasekai.libbox.BridgeSession
@@ -39,8 +38,9 @@ import io.nekohasekai.libbox.SystemProxyStatus
 import io.nekohasekai.libbox.TunOptions
 import io.nekohasekai.libbox.WIFIState
 import java.io.File
-import java.net.Inet4Address
 import java.net.Inet6Address
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * VpnService hosting the sing-box core (libbox). Implements libbox
@@ -48,6 +48,13 @@ import java.net.Inet6Address
  * interface monitoring, interface enumeration. Everything else
  * (protocols, routing, DNS) is the core's job; config JSON comes from
  * Dart (lib/src/config_gen.dart) via MainActivity channel.
+ *
+ * Concurrency model: every start/stop request takes a new generation
+ * number; worker threads check their generation before acting and
+ * before reporting state / calling stopSelf. A stop therefore always
+ * wins over an earlier start still in flight, and a failed start can
+ * never stopSelf() a newer start that superseded it. Core operations
+ * themselves are serialized on [coreLock].
  */
 class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
@@ -55,9 +62,10 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         const val ACTION_START = "com.portal02.cloud.START"
         const val ACTION_STOP = "com.portal02.cloud.STOP"
         const val EXTRA_CONFIG = "config"
-        private const val TAG = "02CloudVpn"
         private const val CHANNEL_ID = "vpn"
+        private const val ALERT_CHANNEL_ID = "alerts"
         private const val NOTIFICATION_ID = 1
+        private const val ALERT_NOTIFICATION_ID = 2
 
         @Volatile private var setupDone = false
 
@@ -66,26 +74,50 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             synchronized(this) {
                 if (setupDone) return
                 val base = File(ctx.filesDir, "sing-box").apply { mkdirs() }
+                val version = try {
+                    ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+                        .versionName ?: "unknown"
+                } catch (_: Exception) {
+                    "unknown"
+                }
                 val opts = SetupOptions()
                 opts.basePath = base.absolutePath
                 opts.workingPath = base.absolutePath
                 opts.tempPath = ctx.cacheDir.absolutePath
                 opts.fixAndroidStack = true
-                opts.logMaxLines = 3000L
-                opts.appVersion = "2.0.3"
-                opts.appMarketingVersion = "2.0.3"
+                opts.logMaxLines = 6000L
+                opts.appVersion = version
+                opts.appMarketingVersion = version
                 Libbox.setup(opts)
                 setupDone = true
                 CoreLog.init(ctx)
-                CoreLog.i("libbox setup done, core ${Libbox.version()}")
+                CoreLog.i("libbox setup done, core ${Libbox.version()}, app $version")
             }
         }
     }
 
-    private var commandServer: CommandServer? = null
-    private var tunFd: ParcelFileDescriptor? = null
-    private var interfaceListener: InterfaceUpdateListener? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val coreLock = ReentrantLock()
+    private val generation = AtomicLong(0)
+
+    @Volatile private var commandServer: CommandServer? = null
+    @Volatile private var tunFd: ParcelFileDescriptor? = null
+    @Volatile private var tunEstablished = false
+    @Volatile private var foregroundStarted = false
+    @Volatile private var userStopRequested = false
+    @Volatile private var lastConfigInMemory: String? = null
+
+    @Volatile private var interfaceListener: InterfaceUpdateListener? = null
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var myTunName: String? = null
+    @Volatile private var lastReportedInterface: String? = null
+    @Volatile private var lastUnderlyingNetwork: Network? = null
+
+    private val localDnsTransport: LocalDNSTransport by lazy {
+        LocalDnsTransport { selectNetwork(requireValidated = false)?.network }
+    }
+
+    // ------------------------------------------------------------ lifecycle
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         CoreLog.init(this)
@@ -96,6 +128,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             // state instead of leaving the UI stuck on 连接中.
             CoreLog.e("onStartCommand failed", e)
             VpnState.setError(this, e.message ?: "服务启动失败")
+            postAlertNotification("02 云连接出现问题", "点按打开 02 云查看")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -104,110 +137,258 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun onStartCommandInner(intent: Intent?): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                // Stop takes a new generation, invalidating any start
+                // still queued or in flight (stop wins).
+                val gen = generation.incrementAndGet()
+                userStopRequested = true
                 VpnState.set("stopping")
-                Thread({
-                    stopCore(clearConfig = true)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }, "core-stop").start()
+                Thread(
+                    { stopCore(gen, clearConfig = true, stopService = true, reason = "user stop") },
+                    "core-stop"
+                ).start()
                 return START_NOT_STICKY
             }
             else -> {
+                // ACTION_START, or a sticky restart with a null intent
+                // after the system reclaimed the service: restore from
+                // the persisted (encrypted) config in that case.
                 val config = intent?.getStringExtra(EXTRA_CONFIG)
                     ?: VpnState.lastConfig(this)
                 if (config.isNullOrEmpty()) {
                     CoreLog.e("start without config")
-                    VpnState.setError(this, "没有可用的节点配置")
+                    VpnState.setError(this, "没有可用的节点配置，请打开 02 云重新连接")
+                    postAlertNotification("02 云连接出现问题", "点按打开 02 云重新连接")
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(
-                        NOTIFICATION_ID, buildNotification(),
-                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, buildNotification())
-                }
-                Thread({ startCore(config) }, "core-start").start()
+                val gen = generation.incrementAndGet()
+                userStopRequested = false
+                startForegroundWithStatus("02 云正在连接", "正在建立连接…")
+                Thread({ startCore(config, gen) }, "core-start").start()
             }
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
-        stopCore()
-        stopSelf()
+        // System/user revoked VPN permission: credentials must not
+        // linger, and there is nothing to restore on boot.
+        userStopRequested = true
+        val gen = generation.incrementAndGet()
+        VpnState.clearConfig(this)
+        Thread(
+            { stopCore(gen, clearConfig = true, stopService = true, reason = "vpn revoked") },
+            "core-revoke-stop"
+        ).start()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopCore()
+        // Distinguish an explicit user stop (config already cleared,
+        // nothing to restore) from system reclaim (keep the encrypted
+        // config and the was_running restore flag so the START_STICKY
+        // restart / boot restore can bring the tunnel back).
+        val explicitStop = userStopRequested
+        if (coreLock.tryLock()) {
+            try {
+                doStopLocked(
+                    clearConfig = explicitStop,
+                    keepRestoreFlag = !explicitStop,
+                    reason = if (explicitStop) "destroy after user stop" else "destroy by system"
+                )
+            } finally {
+                coreLock.unlock()
+            }
+        } else {
+            // Never block the main thread waiting for a core operation
+            // (ANR risk during rapid toggling); finish on a worker.
+            CoreLog.w("onDestroy: core busy, stopping on worker thread")
+            Thread(
+                {
+                    stopCore(
+                        gen = null,
+                        clearConfig = explicitStop,
+                        stopService = false,
+                        keepRestoreFlag = !explicitStop,
+                        reason = "destroy (deferred)"
+                    )
+                },
+                "core-destroy-stop"
+            ).start()
+        }
         super.onDestroy()
     }
 
-    private val coreLock = Any()
+    // ------------------------------------------------------------ core ops
 
-    private fun startCore(config: String) {
-        synchronized(coreLock) {
-            try {
-                CoreLog.i("starting core (config ${config.length} bytes)")
-                VpnState.set("starting")
-                ensureSetup(this)
-                val server = commandServer ?: Libbox.newCommandServer(this, this).also {
-                    it.start()
-                    commandServer = it
-                    CoreLog.i("command server created")
-                }
-                server.startOrReloadService(config, OverrideOptions())
-                VpnState.saveConfig(this, config, true)
-                VpnState.clearError(this)
-                VpnState.set("running")
-                CoreLog.i("core running")
-            } catch (e: Exception) {
-                CoreLog.e("start core failed", e)
-                // Drop the command server so a retry starts from a clean
-                // core instead of reloading into a half-dead instance.
-                try {
-                    commandServer?.closeService()
-                } catch (_: Exception) {
-                }
-                commandServer = null
-                try {
-                    tunFd?.close()
-                } catch (_: Exception) {
-                }
-                tunFd = null
-                VpnState.setError(this, e.message ?: "核心启动失败")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+    private fun startCore(config: String, gen: Long) {
+        coreLock.lock()
+        try {
+            if (gen != generation.get()) {
+                CoreLog.i("start superseded before it ran (gen=$gen), skipping")
+                return
             }
-        }
-    }
-
-    private fun stopCore(clearConfig: Boolean = false) {
-        synchronized(coreLock) {
-            CoreLog.i("stopping core")
-            try {
-                commandServer?.closeService()
-            } catch (e: Exception) {
-                CoreLog.w("closeService: ${e.message}")
+            CoreLog.i("starting core (config ${config.length} bytes)")
+            VpnState.set("starting")
+            updateNotification("02 云正在连接", "正在建立连接…")
+            ensureSetup(this)
+            startOrReloadWithRebuildLocked(config)
+            if (gen != generation.get()) {
+                // A stop or newer start arrived while the core was
+                // starting; it is queued behind coreLock and will
+                // decide the final state. Do not report running.
+                CoreLog.i("start superseded while starting (gen=$gen), not reporting running")
+                return
             }
-            try {
-                tunFd?.close()
-            } catch (_: Exception) {
-            }
-            tunFd = null
-            if (clearConfig) {
-                VpnState.clearConfig(this)
-            } else {
+            lastConfigInMemory = config
+            VpnState.saveConfig(this, config, true)
+            VpnState.clearError(this)
+            VpnState.set("running")
+            updateNotification("02 云已连接", "点按打开 02 云")
+            CoreLog.i("core running")
+        } catch (e: Exception) {
+            CoreLog.e("start core failed", e)
+            cleanupServerLocked()
+            if (gen == generation.get()) {
                 VpnState.setWasRunning(this, false)
+                VpnState.setError(this, e.message ?: "核心启动失败，请重试")
+                postAlertNotification("02 云连接出现问题", "点按打开 02 云查看")
+                stopForegroundAndSelf()
+            } else {
+                // Superseded: the newer operation owns the service
+                // lifecycle; a stale failure must not kill it.
+                CoreLog.w("stale start failure ignored for service lifecycle (gen=$gen)")
             }
-            if (VpnState.state != "error") VpnState.set("stopped")
+        } finally {
+            coreLock.unlock()
         }
     }
 
-    private fun buildNotification(): Notification {
+    /**
+     * startOrReloadService on the existing command server; if that
+     * fails and the server was reused, rebuild the command server once
+     * and retry, so a half-dead core instance cannot wedge every
+     * subsequent connect attempt. Caller must hold [coreLock].
+     */
+    private fun startOrReloadWithRebuildLocked(config: String) {
+        val existing = commandServer
+        if (existing == null) {
+            val server = Libbox.newCommandServer(this, this)
+            commandServer = server
+            server.start()
+            CoreLog.i("command server created")
+            server.startOrReloadService(config, OverrideOptions())
+            return
+        }
+        try {
+            existing.startOrReloadService(config, OverrideOptions())
+        } catch (e: Exception) {
+            CoreLog.w("reload on existing command server failed (${e.message}); rebuilding it")
+            cleanupServerLocked()
+            val server = Libbox.newCommandServer(this, this)
+            commandServer = server
+            server.start()
+            CoreLog.i("command server rebuilt")
+            server.startOrReloadService(config, OverrideOptions())
+        }
+    }
+
+    private fun stopCore(
+        gen: Long?,
+        clearConfig: Boolean,
+        stopService: Boolean,
+        keepRestoreFlag: Boolean = false,
+        reason: String
+    ) {
+        coreLock.lock()
+        try {
+            if (gen != null && gen != generation.get()) {
+                CoreLog.i("stop superseded before it ran (gen=$gen, $reason), skipping")
+                return
+            }
+            doStopLocked(clearConfig, keepRestoreFlag, reason)
+            if (stopService && (gen == null || gen == generation.get())) {
+                stopForegroundAndSelf()
+            }
+        } finally {
+            coreLock.unlock()
+        }
+    }
+
+    /** Caller must hold [coreLock]. */
+    private fun doStopLocked(clearConfig: Boolean, keepRestoreFlag: Boolean, reason: String) {
+        CoreLog.i("stopping core ($reason)")
+        cleanupServerLocked()
+        lastReportedInterface = null
+        if (clearConfig) {
+            VpnState.clearConfig(this)
+            lastConfigInMemory = null
+        } else if (!keepRestoreFlag) {
+            VpnState.setWasRunning(this, false)
+        }
+        if (VpnState.state != "error") VpnState.set("stopped")
+    }
+
+    /** Close and forget the command server + TUN. Caller holds [coreLock]. */
+    private fun cleanupServerLocked() {
+        try {
+            commandServer?.closeService()
+        } catch (e: Exception) {
+            CoreLog.w("closeService: ${e.message}")
+        }
+        try {
+            commandServer?.close()
+        } catch (e: Exception) {
+            CoreLog.w("commandServer close: ${e.message}")
+        }
+        // Always forget the server: reusing a closed/half-dead command
+        // server for the next reload was a wedged-core path.
+        commandServer = null
+        try {
+            tunFd?.close()
+        } catch (_: Exception) {
+        }
+        tunFd = null
+        tunEstablished = false
+        lastUnderlyingNetwork = null
+    }
+
+    private fun stopForegroundAndSelf() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        foregroundStarted = false
+        stopSelf()
+    }
+
+    // ------------------------------------------------------------ notifications
+
+    private fun startForegroundWithStatus(title: String, text: String) {
+        val notification = buildNotification(title, text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID, notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        foregroundStarted = true
+    }
+
+    /** Foreground notification text follows the real core state. */
+    private fun updateNotification(title: String, text: String) {
+        if (!foregroundStarted) return
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(title, text))
+        } catch (e: Exception) {
+            CoreLog.w("update notification failed: ${e.message}")
+        }
+    }
+
+    private fun buildNotification(title: String, text: String): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(
@@ -225,8 +406,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("02 云已连接")
-            .setContentText("点按打开 02 云")
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -234,9 +415,51 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .build()
     }
 
+    /** One-off alert (core exception / start failure), separate from the FGS notification. */
+    private fun postAlertNotification(
+        title: String,
+        text: String,
+        id: Int = ALERT_NOTIFICATION_ID,
+        subtitle: String? = null
+    ) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        ALERT_CHANNEL_ID, "连接提醒",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    )
+                )
+            }
+            val openIntent = PendingIntent.getActivity(
+                this, 2,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+            if (!subtitle.isNullOrBlank()) builder.setContentInfo(subtitle)
+            nm.notify(id, builder.build())
+        } catch (e: Exception) {
+            CoreLog.w("post alert notification failed: ${e.message}")
+        }
+    }
+
+    private fun alertIdFor(identifier: String?): Int {
+        if (identifier.isNullOrEmpty()) return ALERT_NOTIFICATION_ID
+        return 1000 + (identifier.hashCode() and 0x3FFF)
+    }
+
     // ------------------------------------------------ PlatformInterface
 
-    override fun localDNSTransport(): LocalDNSTransport? = null
+    override fun localDNSTransport(): LocalDNSTransport = localDnsTransport
 
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
@@ -252,36 +475,81 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
+        var failures = 0
+        val addresses4 = mutableListOf<String>()
         val inet4 = options.inet4Address
         while (inet4.hasNext()) {
             val p = inet4.next()
-            builder.addAddress(p.address(), p.prefix())
+            try {
+                builder.addAddress(p.address(), p.prefix())
+                addresses4.add("${p.address()}/${p.prefix()}")
+            } catch (e: Exception) {
+                failures++
+                CoreLog.w("openTun addAddress v4 /${p.prefix()} failed: ${e.message}")
+            }
         }
+        val addresses6 = mutableListOf<String>()
         val inet6 = options.inet6Address
         while (inet6.hasNext()) {
             val p = inet6.next()
-            builder.addAddress(p.address(), p.prefix())
+            try {
+                builder.addAddress(p.address(), p.prefix())
+                addresses6.add("${p.address()}/${p.prefix()}")
+            } catch (e: Exception) {
+                failures++
+                CoreLog.w("openTun addAddress v6 /${p.prefix()} failed: ${e.message}")
+            }
         }
+        var route4Count = 0
+        var route6Count = 0
+        var hasDefaultRoute4 = false
+        var hasDefaultRoute6 = false
+        var excludeRouteCount = 0
         if (options.autoRoute) {
             val r4 = options.inet4RouteAddress
-            var hasRoute4 = false
             while (r4.hasNext()) {
                 val p = r4.next()
-                builder.addRoute(p.address(), p.prefix())
-                hasRoute4 = true
+                try {
+                    builder.addRoute(p.address(), p.prefix())
+                    route4Count++
+                    if (p.prefix() == 0) hasDefaultRoute4 = true
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addRoute v4 /${p.prefix()} failed: ${e.message}")
+                }
             }
-            if (!hasRoute4) builder.addRoute("0.0.0.0", 0)
+            if (route4Count == 0) {
+                try {
+                    builder.addRoute("0.0.0.0", 0)
+                    route4Count++
+                    hasDefaultRoute4 = true
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addRoute 0.0.0.0/0 failed: ${e.message}")
+                }
+            }
             val r6 = options.inet6RouteAddress
-            var hasRoute6 = false
             while (r6.hasNext()) {
                 val p = r6.next()
-                builder.addRoute(p.address(), p.prefix())
-                hasRoute6 = true
+                try {
+                    builder.addRoute(p.address(), p.prefix())
+                    route6Count++
+                    if (p.prefix() == 0) hasDefaultRoute6 = true
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addRoute v6 /${p.prefix()} failed: ${e.message}")
+                }
             }
-            if (!hasRoute6) {
+            if (route6Count == 0) {
                 try {
                     builder.addRoute("::", 0)
-                } catch (_: Exception) {
+                    route6Count++
+                    hasDefaultRoute6 = true
+                } catch (e: Exception) {
+                    // IPv6 traffic would bypass the tunnel; make it
+                    // visible instead of silently leaking.
+                    failures++
+                    CoreLog.w("openTun addRoute ::/0 failed (IPv6 may bypass VPN): ${e.message}")
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -294,7 +562,10 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                                 java.net.InetAddress.getByName(p.address()), p.prefix()
                             )
                         )
-                    } catch (_: Exception) {
+                        excludeRouteCount++
+                    } catch (e: Exception) {
+                        failures++
+                        CoreLog.w("openTun excludeRoute v4 /${p.prefix()} failed: ${e.message}")
                     }
                 }
                 val e6 = options.inet6RouteExcludeAddress
@@ -306,48 +577,122 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                                 java.net.InetAddress.getByName(p.address()), p.prefix()
                             )
                         )
-                    } catch (_: Exception) {
+                        excludeRouteCount++
+                    } catch (e: Exception) {
+                        failures++
+                        CoreLog.w("openTun excludeRoute v6 /${p.prefix()} failed: ${e.message}")
                     }
                 }
             }
         }
+        val dnsServers = mutableListOf<String>()
+        var dnsAdded = 0
         try {
             val dns = options.getDNSServerAddress()
-            while (dns.hasNext()) builder.addDnsServer(dns.next())
-        } catch (_: Exception) {
-        }
-        val include = options.includePackage
-        var hasInclude = false
-        while (include.hasNext()) {
-            hasInclude = true
-            try {
-                builder.addAllowedApplication(include.next())
-            } catch (_: PackageManager.NameNotFoundException) {
+            while (dns.hasNext()) {
+                val server = dns.next()
+                dnsServers.add(server)
+                try {
+                    builder.addDnsServer(server)
+                    dnsAdded++
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addDnsServer failed: ${e.message}")
+                }
             }
+        } catch (e: Exception) {
+            failures++
+            CoreLog.w("openTun reading DNS servers failed: ${e.message}")
         }
-        if (!hasInclude) {
+        // Per-app lists: counts only in logs, never package names.
+        val includeRequested = mutableListOf<String>()
+        val include = options.includePackage
+        while (include.hasNext()) includeRequested.add(include.next())
+        var includeAdded = 0
+        var excludeAdded = 0
+        var excludeRequestedCount = 0
+        if (includeRequested.isNotEmpty()) {
+            // Include mode: only listed apps enter the tunnel. Our own
+            // package is always filtered out (mixing allowed+disallowed
+            // lists is not permitted by Builder, and routing ourselves
+            // through the tunnel would loop portal/core traffic).
+            val seen = mutableSetOf<String>()
+            for (pkg in includeRequested) {
+                if (pkg.isBlank() || pkg == packageName || !seen.add(pkg)) continue
+                try {
+                    builder.addAllowedApplication(pkg)
+                    includeAdded++
+                } catch (e: PackageManager.NameNotFoundException) {
+                    failures++
+                    CoreLog.w("openTun include app not found, skipped")
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addAllowedApplication failed: ${e.message}")
+                }
+            }
+            if (includeAdded == 0) {
+                // Android semantics: an allowed-list that ends up empty
+                // means NO app uses the VPN. Fail loudly through the
+                // normal start-error path instead of reporting a
+                // running tunnel that carries nothing.
+                CoreLog.e(
+                    "openTun per-app include list unusable: " +
+                        "requested=${includeRequested.size} added=0"
+                )
+                throw Exception("分应用连接名单里的应用都不可用，请检查名单后重试")
+            }
+        } else {
             // Never route our own traffic (portal API, core dials are
             // protected, but keep the app itself out of the tunnel).
             try {
                 builder.addDisallowedApplication(packageName)
-            } catch (_: PackageManager.NameNotFoundException) {
+                excludeAdded++
+            } catch (e: PackageManager.NameNotFoundException) {
+                failures++
+                CoreLog.w("openTun exclude own package failed")
             }
             val exclude = options.excludePackage
             while (exclude.hasNext()) {
+                val pkg = exclude.next()
+                excludeRequestedCount++
+                if (pkg.isBlank() || pkg == packageName) continue
                 try {
-                    builder.addDisallowedApplication(exclude.next())
-                } catch (_: PackageManager.NameNotFoundException) {
+                    builder.addDisallowedApplication(pkg)
+                    excludeAdded++
+                } catch (e: PackageManager.NameNotFoundException) {
+                    failures++
+                    CoreLog.w("openTun exclude app not found, skipped")
+                } catch (e: Exception) {
+                    failures++
+                    CoreLog.w("openTun addDisallowedApplication failed: ${e.message}")
                 }
             }
         }
         CoreLog.i(
-            "openTun mtu=${options.getMTU()} autoRoute=${options.autoRoute}"
+            "openTun mtu=${options.getMTU()} autoRoute=${options.autoRoute} " +
+                "addr4=$addresses4 addr6=$addresses6 " +
+                "route4=$route4Count(default=$hasDefaultRoute4) " +
+                "route6=$route6Count(default=$hasDefaultRoute6) " +
+                "excludeRoute=$excludeRouteCount " +
+                "dns=$dnsAdded/${dnsServers.size}$dnsServers " +
+                "includeApps=$includeAdded/${includeRequested.size} " +
+                "excludeApps=$excludeAdded/${excludeRequestedCount + 1} " +
+                "failures=$failures"
         )
         val pfd = builder.establish()
-            ?: throw Exception("VPN establish failed (permission revoked?)")
+            ?: throw Exception("VPN 建立失败，请重新允许 VPN 连接后重试")
         CoreLog.i("tun established")
-        tunFd?.close()
+        try {
+            tunFd?.close()
+        } catch (_: Exception) {
+        }
         tunFd = pfd
+        tunEstablished = true
+        // Tell the system which physical network carries this VPN so
+        // connectivity checks / underlying-network consumers do not
+        // mistake the tunnel for its own underlying network.
+        lastUnderlyingNetwork = null
+        updateUnderlyingNetworks()
         return pfd.detachFd()
     }
 
@@ -361,22 +706,140 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         throw Exception("process lookup not supported")
     }
 
+    // ------------------------------------------ default interface monitor
+    //
+    // The core binds outbound sockets to the interface reported here
+    // (auto_detect_interface). Reporting the VPN's own tun interface,
+    // or a dead/unvalidated network, black-holes every dial. So:
+    // candidates must be INTERNET + NOT_VPN + non-tun, only VALIDATED
+    // networks are reported, and among those the system default
+    // network wins instead of whichever callback fired last.
+
+    private class NetCandidate(
+        val network: Network,
+        val name: String,
+        val index: Int,
+        val expensive: Boolean,
+        val validated: Boolean,
+        val score: Int
+    )
+
+    private fun isTunName(name: String): Boolean =
+        name == myTunName || name.startsWith("tun") || name.startsWith("ppp")
+
+    private fun candidateFor(cm: ConnectivityManager, network: Network): NetCandidate? {
+        val caps = cm.getNetworkCapabilities(network) ?: return null
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return null
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+        val lp = cm.getLinkProperties(network) ?: return null
+        val name = lp.interfaceName ?: return null
+        if (isTunName(name)) return null
+        val index = try {
+            java.net.NetworkInterface.getByName(name)?.index ?: -1
+        } catch (_: Exception) {
+            -1
+        }
+        if (index <= 0) return null
+        val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        var score = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 300
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 200
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 100
+            else -> 50
+        }
+        if (!expensive) score += 50
+        score += minOf(caps.linkDownstreamBandwidthKbps / 1000, 50)
+        return NetCandidate(
+            network = network,
+            name = name,
+            index = index,
+            expensive = expensive,
+            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            score = score
+        )
+    }
+
+    private fun selectNetwork(requireValidated: Boolean): NetCandidate? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        val candidates = mutableListOf<NetCandidate>()
+        for (network in cm.allNetworks) {
+            val candidate = candidateFor(cm, network) ?: continue
+            if (requireValidated && !candidate.validated) continue
+            candidates.add(candidate)
+        }
+        if (candidates.isEmpty()) return null
+        // Prefer the system default network when it is one of the
+        // (non-VPN) candidates. With our package excluded from the
+        // tunnel, activeNetwork is the underlying default; when the
+        // VPN itself is the default it is filtered out above.
+        val active = cm.activeNetwork
+        if (active != null) {
+            candidates.firstOrNull { it.network == active }?.let { return it }
+        }
+        return candidates.maxByOrNull { it.score }
+    }
+
+    private fun updateUnderlyingNetworks() {
+        if (!tunEstablished) return
+        val best = selectNetwork(requireValidated = false)
+        if (best?.network == lastUnderlyingNetwork) return
+        try {
+            setUnderlyingNetworks(
+                if (best == null) null else arrayOf(best.network)
+            )
+            lastUnderlyingNetwork = best?.network
+            CoreLog.i(
+                "underlying network set to ${best?.name ?: "system default"} " +
+                    "(validated=${best?.validated})"
+            )
+        } catch (e: Exception) {
+            CoreLog.w("setUnderlyingNetworks failed: ${e.message}")
+        }
+    }
+
+    private fun refreshDefaultInterface(reason: String, force: Boolean = false) {
+        updateUnderlyingNetworks()
+        val listener = interfaceListener ?: return
+        val best = selectNetwork(requireValidated = true)
+        if (best == null) {
+            if (force || lastReportedInterface != null) {
+                listener.updateDefaultInterface("", -1, false, false)
+                lastReportedInterface = null
+                CoreLog.w("no validated underlying network ($reason); reported none to core")
+            }
+            return
+        }
+        val key = "${best.name}|${best.index}|${best.expensive}"
+        if (force || key != lastReportedInterface) {
+            listener.updateDefaultInterface(best.name, best.index, best.expensive, false)
+            lastReportedInterface = key
+            CoreLog.i(
+                "default interface ${best.name} index=${best.index} " +
+                    "expensive=${best.expensive} validated=true ($reason)"
+            )
+        }
+    }
+
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         interfaceListener = listener
+        lastReportedInterface = null
         val cm = getSystemService(ConnectivityManager::class.java)
+        unregisterNetworkCallbacks(cm)
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = report(cm, network)
+            override fun onAvailable(network: Network) =
+                refreshDefaultInterface("network available")
+
             override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) =
-                report(cm, network)
+                refreshDefaultInterface("link properties changed")
+
             override fun onCapabilitiesChanged(
                 network: Network,
                 caps: NetworkCapabilities
-            ) = report(cm, network)
-            override fun onLost(network: Network) {
-                val active = cm.activeNetwork
-                if (active != null) report(cm, active)
-                else listener.updateDefaultInterface("", -1, false, false)
-            }
+            ) = refreshDefaultInterface("capabilities changed")
+
+            override fun onLost(network: Network) =
+                refreshDefaultInterface("network lost")
         }
         networkCallback = callback
         val request = NetworkRequest.Builder()
@@ -384,35 +847,54 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         cm.registerNetworkCallback(request, callback)
-        cm.activeNetwork?.let { report(cm, it) }
-    }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Also watch the system default network itself: when the
+            // default switches (Wi-Fi <-> cellular) re-run selection
+            // even if no per-network callback ordering makes it obvious.
+            val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) =
+                    refreshDefaultInterface("default network changed")
 
-    private fun report(cm: ConnectivityManager, network: Network) {
-        val listener = interfaceListener ?: return
-        val lp = cm.getLinkProperties(network) ?: return
-        val caps = cm.getNetworkCapabilities(network)
-        val name = lp.interfaceName ?: return
-        val index = try {
-            java.net.NetworkInterface.getByName(name)?.index ?: -1
-        } catch (_: Exception) {
-            -1
+                override fun onLost(network: Network) =
+                    refreshDefaultInterface("default network lost")
+
+                override fun onCapabilitiesChanged(
+                    network: Network,
+                    caps: NetworkCapabilities
+                ) = refreshDefaultInterface("default capabilities changed")
+            }
+            defaultNetworkCallback = defaultCallback
+            try {
+                cm.registerDefaultNetworkCallback(defaultCallback)
+            } catch (e: Exception) {
+                CoreLog.w("registerDefaultNetworkCallback failed: ${e.message}")
+                defaultNetworkCallback = null
+            }
         }
-        val expensive = caps?.hasCapability(
-            NetworkCapabilities.NET_CAPABILITY_NOT_METERED
-        ) != true
-        listener.updateDefaultInterface(name, index, expensive, false)
+        refreshDefaultInterface("monitor start", force = true)
     }
 
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+    private fun unregisterNetworkCallbacks(cm: ConnectivityManager) {
         networkCallback?.let {
             try {
-                getSystemService(ConnectivityManager::class.java)
-                    .unregisterNetworkCallback(it)
+                cm.unregisterNetworkCallback(it)
             } catch (_: Exception) {
             }
         }
         networkCallback = null
-        interfaceListener = null
+        defaultNetworkCallback?.let {
+            try {
+                cm.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        defaultNetworkCallback = null
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        unregisterNetworkCallbacks(getSystemService(ConnectivityManager::class.java))
+        if (interfaceListener === listener) interfaceListener = null
+        lastReportedInterface = null
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
@@ -422,14 +904,22 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val gatewayByIface = mutableMapOf<String, List<String>>()
         val typeByIface = mutableMapOf<String, Int>()
         val meteredByIface = mutableMapOf<String, Boolean>()
+        val vpnIfaceNames = mutableSetOf<String>()
         for (network in cm.allNetworks) {
             val lp = cm.getLinkProperties(network) ?: continue
             val name = lp.interfaceName ?: continue
+            val caps = cm.getNetworkCapabilities(network)
+            val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true
+            if (isVpn || isTunName(name)) {
+                // Never offer the tunnel itself as an outbound interface.
+                vpnIfaceNames.add(name)
+                continue
+            }
             dnsByIface[name] = lp.dnsServers.mapNotNull { it.hostAddress }
             gatewayByIface[name] = lp.routes
                 .filter { it.isDefaultRoute }
                 .mapNotNull { it.gateway?.hostAddress }
-            val caps = cm.getNetworkCapabilities(network)
             typeByIface[name] = when {
                 caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
                     Libbox.InterfaceTypeWIFI
@@ -447,6 +937,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         while (ifaces.hasMoreElements()) {
             val iface = ifaces.nextElement()
             if (!iface.isUp || iface.isLoopback) continue
+            if (iface.name in vpnIfaceNames || isTunName(iface.name)) continue
             val addresses = mutableListOf<String>()
             for (addr in iface.interfaceAddresses) {
                 val host = addr.address?.hostAddress ?: continue
@@ -482,12 +973,50 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun underAppStore(): Boolean = false
     override fun includeAllNetworks(): Boolean = false
     override fun readWIFIState(): WIFIState? = null
-    override fun clearDNSCache() {}
-    override fun sendNotification(notification: LibboxNotification) {}
-    override fun cancelNotification(identifier: String, typeID: Int) {}
+
+    override fun clearDNSCache() {
+        // Our local transport holds no cache of its own (Android's
+        // resolver cache is system-managed), so the useful refresh is
+        // to re-evaluate the underlying network and re-report the
+        // default interface, forcing the core to drop stale bindings.
+        CoreLog.i("clearDNSCache: refreshing underlying network / default interface")
+        lastUnderlyingNetwork = null
+        refreshDefaultInterface("clearDNSCache", force = true)
+    }
+
+    override fun sendNotification(notification: LibboxNotification) {
+        // Core exceptions must reach the user instead of being dropped.
+        val title = notification.title?.takeIf { it.isNotBlank() } ?: "02 云提醒"
+        val body = notification.body ?: ""
+        CoreLog.w(
+            "core notification: title=${title.take(200)} bodyChars=${body.length}"
+        )
+        postAlertNotification(
+            title = title,
+            text = body.ifBlank { "点按打开 02 云查看" },
+            id = alertIdFor(notification.identifier),
+            subtitle = notification.subtitle
+        )
+    }
+
+    override fun cancelNotification(identifier: String, typeID: Int) {
+        try {
+            getSystemService(NotificationManager::class.java)
+                .cancel(alertIdFor(identifier))
+            CoreLog.i("core notification cancelled")
+        } catch (e: Exception) {
+            CoreLog.w("cancel notification failed: ${e.message}")
+        }
+    }
+
     override fun startNeighborMonitor(listener: NeighborUpdateListener) {}
     override fun closeNeighborMonitor(listener: NeighborUpdateListener) {}
-    override fun registerMyInterface(name: String) {}
+
+    override fun registerMyInterface(name: String) {
+        myTunName = name
+        CoreLog.i("tun interface registered: $name")
+    }
+
     override fun usePlatformShell(): Boolean = false
     override fun checkPlatformShell() {
         throw Exception("shell not supported")
@@ -520,12 +1049,65 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     // ------------------------------------------------ CommandServerHandler
 
     override fun serviceStop() {
-        stopCore()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        userStopRequested = true
+        val gen = generation.incrementAndGet()
+        VpnState.set("stopping")
+        Thread(
+            { stopCore(gen, clearConfig = true, stopService = true, reason = "core serviceStop") },
+            "core-service-stop"
+        ).start()
     }
 
-    override fun serviceReload() {}
+    override fun serviceReload() {
+        if (userStopRequested) {
+            CoreLog.w("serviceReload ignored: user stop in progress")
+            return
+        }
+        val gen = generation.get()
+        Thread({ reloadCore(gen) }, "core-reload").start()
+    }
+
+    private fun reloadCore(gen: Long) {
+        coreLock.lock()
+        try {
+            if (gen != generation.get() || userStopRequested) {
+                CoreLog.i("reload superseded before it ran, skipping")
+                return
+            }
+            val config = lastConfigInMemory ?: VpnState.lastConfig(this)
+            if (config.isNullOrEmpty()) {
+                CoreLog.w("serviceReload ignored: no config available")
+                return
+            }
+            CoreLog.i("reloading core (config ${config.length} bytes)")
+            VpnState.set("starting")
+            updateNotification("02 云正在重新连接", "正在重新建立连接…")
+            ensureSetup(this)
+            startOrReloadWithRebuildLocked(config)
+            if (gen != generation.get() || userStopRequested) {
+                CoreLog.i("reload superseded while reloading, not reporting running")
+                return
+            }
+            lastConfigInMemory = config
+            VpnState.saveConfig(this, config, true)
+            VpnState.clearError(this)
+            VpnState.set("running")
+            updateNotification("02 云已连接", "点按打开 02 云")
+            CoreLog.i("core reloaded")
+        } catch (e: Exception) {
+            CoreLog.e("reload core failed", e)
+            cleanupServerLocked()
+            if (gen == generation.get() && !userStopRequested) {
+                VpnState.setWasRunning(this, false)
+                VpnState.setError(this, e.message ?: "连接已断开，请重新连接")
+                postAlertNotification("02 云连接出现问题", "点按打开 02 云重新连接")
+                stopForegroundAndSelf()
+            }
+        } finally {
+            coreLock.unlock()
+        }
+    }
+
     override fun getSystemProxyStatus(): SystemProxyStatus {
         val s = SystemProxyStatus()
         s.available = false

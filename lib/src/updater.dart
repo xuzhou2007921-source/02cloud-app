@@ -14,6 +14,21 @@ import 'sha256.dart';
 /// (Android) or run the Inno Setup installer (Windows).
 ///
 /// Nothing is installed when the hash does not match.
+
+/// Cancellation handle for [Updater.download] (P1-17). Calling
+/// [cancel] aborts the transfer promptly, deletes the partial file
+/// and makes the download future throw 已取消下载.
+class UpdateDownloadCancel {
+  bool _cancelled = false;
+  void Function()? _onCancel;
+  bool get cancelled => _cancelled;
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    _onCancel?.call();
+  }
+}
+
 class Updater {
   static const _channel = MethodChannel('com.portal02.cloud/update');
 
@@ -24,6 +39,8 @@ class Updater {
     String token,
     ClientUpdate update, {
     required void Function(int received, int total) onProgress,
+    UpdateDownloadCancel? cancel,
+    http.Client? clientOverride,
   }) async {
     if (!update.canInstallInApp) {
       throw PortalException('这次更新需要在 02yun.top 网站上下载安装');
@@ -34,12 +51,25 @@ class Updater {
       '${Directory.systemTemp.path}${Platform.pathSeparator}'
       '02cloud-update-${update.version}.$ext',
     );
-    final client = http.Client();
+    final client = clientOverride ?? http.Client();
     IOSink? sink;
+    StreamSubscription<List<int>>? sub;
+    // Abort promptly on cancel even if the stream stalls: closing
+    // the client breaks the in-flight request.
+    cancel?._onCancel = () {
+      unawaited(sub?.cancel() ?? Future<void>.value());
+      client.close();
+    };
     try {
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
+      }
       final req = http.Request('GET', uri)
         ..headers['Authorization'] = 'Bearer $token';
       final resp = await client.send(req).timeout(const Duration(seconds: 30));
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
+      }
       if (resp.statusCode == 401) {
         throw PortalException('登录已过期，请重新登录后再更新', 401);
       }
@@ -52,13 +82,39 @@ class Updater {
       sink = file.openWrite();
       final hash = Sha256();
       var received = 0;
-      await for (final chunk in resp.stream.timeout(
-        const Duration(seconds: 60),
-      )) {
-        sink.add(chunk);
-        hash.add(chunk);
-        received += chunk.length;
-        onProgress(received, total);
+      final done = Completer<void>();
+      sub = resp.stream
+          .timeout(const Duration(seconds: 60))
+          .listen(
+            (chunk) {
+              if (cancel?.cancelled ?? false) return;
+              sink!.add(chunk);
+              hash.add(chunk);
+              received += chunk.length;
+              onProgress(received, total);
+            },
+            onError: (Object e) {
+              if (!done.isCompleted) done.completeError(e);
+            },
+            onDone: () {
+              if (!done.isCompleted) done.complete();
+            },
+            cancelOnError: true,
+          );
+      // Wake up immediately when the user cancels, even mid-stall.
+      final cancelWake = cancel;
+      if (cancelWake != null) {
+        final prev = cancelWake._onCancel;
+        cancelWake._onCancel = () {
+          prev?.call();
+          if (!done.isCompleted) {
+            done.completeError(PortalException('已取消下载'));
+          }
+        };
+      }
+      await done.future;
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
       }
       await sink.flush();
       await sink.close();
@@ -78,9 +134,14 @@ class Updater {
       throw PortalException('下载超时，请检查网络后重新点更新');
     } catch (_) {
       await _deleteQuietly(file, sink);
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
+      }
       throw PortalException('下载失败，请检查网络后重新点更新');
     } finally {
-      client.close();
+      cancel?._onCancel = null;
+      await sub?.cancel();
+      if (clientOverride == null) client.close();
     }
   }
 

@@ -29,9 +29,16 @@ class LoginResult {
   });
 }
 
+String _asString(Object? v, [String fallback = '']) =>
+    v is String ? v : fallback;
+
 /// Client for the portal /api/client/* endpoints. Portal base URL is the
 /// only hardcoded endpoint; node credentials come from /api/client/config
 /// at runtime.
+///
+/// Parsing is deliberately tolerant (P1-13): a malformed field or one
+/// bad node entry must surface as a plain-language [PortalException]
+/// (or be skipped), never as a TypeError that wedges startup.
 class PortalApi {
   static const baseUrl = 'https://02yun.top';
   final http.Client _client;
@@ -42,6 +49,7 @@ class PortalApi {
     String path, {
     String? token,
     Map<String, dynamic>? body,
+    Duration timeout = const Duration(seconds: 20),
   }) async {
     final uri = Uri.parse('$baseUrl$path');
     final headers = {
@@ -55,7 +63,7 @@ class PortalApi {
           await (method == 'GET'
                   ? _client.get(uri, headers: headers)
                   : _client.post(uri, headers: headers, body: jsonEncode(body)))
-              .timeout(const Duration(seconds: 20));
+              .timeout(timeout);
     } on TimeoutException {
       throw PortalException('连接 02 云网站超时，请检查网络');
     } catch (_) {
@@ -63,14 +71,16 @@ class PortalApi {
     }
     Map<String, dynamic> data;
     try {
-      data = (jsonDecode(utf8.decode(resp.bodyBytes)) as Map)
-          .cast<String, dynamic>();
+      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (decoded is! Map) throw const FormatException('not an object');
+      data = decoded.cast<String, dynamic>();
     } catch (_) {
       throw PortalException('02 云网站返回异常（${resp.statusCode}）', resp.statusCode);
     }
     if (resp.statusCode != 200 || data['success'] != true) {
+      final err = _asString(data['error']);
       throw PortalException(
-        (data['error'] as String?) ?? '请求失败（${resp.statusCode}）',
+        err.isNotEmpty ? err : '请求失败（${resp.statusCode}）',
         resp.statusCode,
       );
     }
@@ -83,30 +93,70 @@ class PortalApi {
       '/api/client/login',
       body: {'username': username, 'password': password},
     );
-    final user = (d['user'] as Map?) ?? const {};
-    final token = d['token'] as String?;
-    if (token == null || token.isEmpty) {
+    final user = d['user'] is Map
+        ? (d['user'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
+    final token = _asString(d['token']);
+    if (token.isEmpty) {
       throw PortalException('登录失败，请稍后再试');
     }
+    final name = _asString(user['username']);
     return LoginResult(
       token: token,
       tokenExpiresAt: (d['token_expires_at'] as num?)?.toInt() ?? 0,
-      username: (user['username'] ?? username) as String,
+      username: name.isNotEmpty ? name : username,
       isAdmin: user['is_admin'] == true,
-      siteName: (d['site_name'] ?? '02 云') as String,
+      siteName: _asString(d['site_name'], '02 云'),
     );
   }
 
-  Future<MeInfo> me(String token) async =>
-      MeInfo.fromJson(await _request('GET', '/api/client/me', token: token));
+  Future<MeInfo> me(
+    String token, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final d = await _request(
+      'GET',
+      '/api/client/me',
+      token: token,
+      timeout: timeout,
+    );
+    try {
+      return MeInfo.fromJson(d);
+    } catch (_) {
+      throw PortalException('账号信息读不出来，请稍后再试');
+    }
+  }
 
-  Future<List<PortalNode>> config(String token) async {
-    final d = await _request('GET', '/api/client/config', token: token);
-    final nodes = ((d['nodes'] as List?) ?? const [])
-        .map((e) => PortalNode.fromJson((e as Map).cast<String, dynamic>()))
-        .where((n) => n.host.isNotEmpty && n.credential.isNotEmpty)
-        .toList();
-    if (nodes.isEmpty) throw PortalException('暂时没有可用节点，请稍后再试');
+  /// Node list for this account. An empty list is a real answer
+  /// (server took the nodes offline) and is returned as-is so the
+  /// caller can drop stale cached nodes instead of using them
+  /// forever; individual malformed entries are skipped.
+  Future<List<PortalNode>> config(
+    String token, {
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final d = await _request(
+      'GET',
+      '/api/client/config',
+      token: token,
+      timeout: timeout,
+    );
+    final raw = d['nodes'];
+    if (raw != null && raw is! List) {
+      throw PortalException('节点信息读不出来，请稍后再试');
+    }
+    final nodes = <PortalNode>[];
+    for (final e in (raw as List?) ?? const []) {
+      if (e is! Map) continue;
+      try {
+        final n = PortalNode.fromJson(e.cast<String, dynamic>());
+        if (n.name.isNotEmpty && n.host.isNotEmpty && n.credential.isNotEmpty) {
+          nodes.add(n);
+        }
+      } catch (_) {
+        // Skip the bad entry, keep the rest.
+      }
+    }
     return nodes;
   }
 

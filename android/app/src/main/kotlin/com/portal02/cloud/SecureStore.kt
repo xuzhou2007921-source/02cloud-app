@@ -11,22 +11,24 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * AES-256-GCM encryption with a key held in the Android Keystore, used
- * to store the portal login token at rest. Ciphertext format:
- * base64(iv):base64(ciphertext).
+ * to store secrets at rest (portal login token, last VPN config).
+ * Ciphertext format: base64(iv):base64(ciphertext). Each purpose gets
+ * its own Keystore alias so one key being invalidated/reset does not
+ * silently take the other secret with it.
  */
 object SecureStore {
     private const val ALIAS = "portal02_token_key"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
-    private fun key(): SecretKey {
+    private fun key(alias: String): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let {
+        (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let {
             return it.secretKey
         }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(
             KeyGenParameterSpec.Builder(
-                ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -37,9 +39,9 @@ object SecureStore {
         return gen.generateKey()
     }
 
-    fun encrypt(plain: String): String {
+    fun encrypt(plain: String, alias: String = ALIAS): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, key(alias))
         val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
         val ct = Base64.encodeToString(
             cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP
@@ -47,13 +49,13 @@ object SecureStore {
         return "$iv:$ct"
     }
 
-    fun decrypt(value: String): String {
+    fun decrypt(value: String, alias: String = ALIAS): String {
         val parts = value.split(":", limit = 2)
         require(parts.size == 2) { "bad ciphertext" }
         val iv = Base64.decode(parts[0], Base64.NO_WRAP)
         val ct = Base64.decode(parts[1], Base64.NO_WRAP)
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, key(alias), GCMParameterSpec(128, iv))
         return String(cipher.doFinal(ct), Charsets.UTF_8)
     }
 }

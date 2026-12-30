@@ -18,16 +18,26 @@ class PortalNode {
     required this.params,
   });
 
-  factory PortalNode.fromJson(Map<String, dynamic> j) => PortalNode(
-    name: (j['name'] ?? '') as String,
-    protocol: (j['protocol'] ?? '') as String,
-    host: (j['host'] ?? '') as String,
-    port: (j['port'] as num?)?.toInt() ?? 443,
-    credential: (j['credential'] ?? '') as String,
-    params: ((j['params'] as Map?) ?? const {}).map(
-      (k, v) => MapEntry(k.toString(), v.toString()),
-    ),
-  );
+  factory PortalNode.fromJson(Map<String, dynamic> j) {
+    String str(Object? v) => v == null ? '' : v.toString();
+    final rawPort = j['port'];
+    return PortalNode(
+      name: str(j['name']),
+      protocol: str(j['protocol']),
+      host: str(j['host']),
+      port: rawPort is num
+          ? rawPort.toInt()
+          : int.tryParse(str(rawPort)) ?? 443,
+      credential: str(j['credential']),
+      // Null param values are dropped, never stringified: downstream
+      // config generation treats any non-empty value as real, so a
+      // delivered `"obfs": null` must not become the string "null".
+      params: {
+        for (final e in ((j['params'] as Map?) ?? const {}).entries)
+          if (e.value != null) e.key.toString(): e.value.toString(),
+      },
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'name': name,
@@ -169,9 +179,7 @@ class RoutingRules {
   static final RegExp _domainRe = RegExp(
     r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$',
   );
-  static final RegExp _tldRe = RegExp(
-    r'^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$',
-  );
+  static final RegExp _tldRe = RegExp(r'^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$');
 
   final List<String> directDomains;
   final List<String> proxyDomains;
@@ -237,9 +245,9 @@ class RoutingRules {
         ? direct.sublist(0, maxDomainsPerList)
         : direct;
     final directSet = cappedDirect.toSet();
-    final proxy = _sanitizeList(
-      proxyDomains,
-    ).where((d) => !directSet.contains(d)).toList(growable: false);
+    final proxy = _sanitizeList(proxyDomains)
+        .where((d) => !directSet.contains(d))
+        .toList(growable: false);
 
     return RoutingRules._(
       directDomains: List<String>.unmodifiable(cappedDirect),
@@ -254,12 +262,16 @@ class RoutingRules {
     final rawDirect = j['direct_domains'];
     final rawProxy = j['proxy_domains'];
     final rawVer = j['rules_version'];
-    if (rawDirect is! List && rawProxy is! List && rawVer is! num) {
+    // Both lists must be present. A missing field means "not
+    // delivered" (keep the cached rules), never "clear that list" —
+    // otherwise a partial/older server response silently wipes the
+    // delivered domains.
+    if (rawDirect is! List || rawProxy is! List) {
       return null;
     }
     return RoutingRules.sanitized(
-      directDomains: rawDirect is List ? rawDirect : const [],
-      proxyDomains: rawProxy is List ? rawProxy : const [],
+      directDomains: rawDirect,
+      proxyDomains: rawProxy,
       rulesVersion: (rawVer as num?)?.toInt() ?? 0,
     );
   }
@@ -271,24 +283,26 @@ class RoutingRules {
   };
 
   bool sameDomainsAs(RoutingRules other) {
-    if (directDomains.length != other.directDomains.length ||
-        proxyDomains.length != other.proxyDomains.length) {
-      return false;
-    }
-    for (var i = 0; i < directDomains.length; i++) {
-      if (directDomains[i] != other.directDomains[i]) return false;
-    }
-    for (var i = 0; i < proxyDomains.length; i++) {
-      if (proxyDomains[i] != other.proxyDomains[i]) return false;
-    }
-    return true;
+    // Order inside a domain_suffix list does not affect routing, so
+    // a server-side reorder alone is not a change worth reconnecting
+    // for.
+    bool sameSet(List<String> a, List<String> b) =>
+        a.length == b.length && a.toSet().containsAll(b);
+    return sameSet(directDomains, other.directDomains) &&
+        sameSet(proxyDomains, other.proxyDomains);
   }
 
   /// True when [incoming] represents a newer or modified server rule set.
+  ///
+  /// Versions are monotonic: a lower incoming version is stale (an
+  /// out-of-order response) and never applied — a server rollback
+  /// must bump the version. At equal version (including both 0,
+  /// when the server does not version its lists) a domain change
+  /// still applies.
   bool shouldApplyUpdate(RoutingRules incoming) {
+    if (incoming.rulesVersion < rulesVersion) return false;
     if (incoming.rulesVersion > rulesVersion) return true;
-    if (incoming.rulesVersion > 0 && !sameDomainsAs(incoming)) return true;
-    return false;
+    return !sameDomainsAs(incoming);
   }
 }
 

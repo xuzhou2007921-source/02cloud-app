@@ -107,8 +107,15 @@ class AndroidCore implements ProxyCore {
     _controller.add(s);
   }
 
+  /// Replays the current state to every new listener first, so a
+  /// `running` state learned before AppState subscribed (process
+  /// restart takeover, P0-3) can never be lost.
   @override
-  Stream<CoreState> get stateStream => _controller.stream;
+  Stream<CoreState> get stateStream async* {
+    yield _state;
+    yield* _controller.stream;
+  }
+
   @override
   CoreState get state => _state;
   @override
@@ -160,7 +167,10 @@ class AndroidCore implements ProxyCore {
     _set(CoreState.stopping);
     final stoppedFuture = _controller.stream
         .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
-        .timeout(const Duration(seconds: 6), onTimeout: () => CoreState.stopped);
+        .timeout(
+          const Duration(seconds: 6),
+          onTimeout: () => CoreState.stopped,
+        );
     try {
       await _method.invokeMethod('stop');
       await stoppedFuture;
@@ -198,13 +208,15 @@ class AndroidCore implements ProxyCore {
   }
 
   /// Recent sanitized core logs (native + sing-box), safe to copy/share.
+  /// Throws on read failure so the UI can say so instead of
+  /// pretending there are no logs (P1-14).
   @override
   Future<String> fetchLogs() async {
     try {
       final raw = await _method.invokeMethod<String>('logs') ?? '';
       return sanitizeLog(raw);
     } catch (_) {
-      return '';
+      throw CoreException('读取日志失败，请稍后再试');
     }
   }
 
@@ -212,7 +224,9 @@ class AndroidCore implements ProxyCore {
   Future<void> clearLogs() async {
     try {
       await _method.invokeMethod('clearLogs');
-    } catch (_) {}
+    } catch (_) {
+      throw CoreException('清空日志失败，请稍后再试');
+    }
   }
 
   @override
@@ -226,12 +240,67 @@ class AndroidCore implements ProxyCore {
   }
 }
 
-/// Strip credentials/tokens/UUIDs/node addresses from log text before
-/// showing or copying it. Native side sanitizes too; this is belt and
-/// braces for anything that reaches Dart.
+/// Hostnames that are safe (and useful) to keep in shared logs: our
+/// own site and the public latency-probe targets. Everything else
+/// that looks like a domain is treated as a possible node address
+/// and hidden.
+const _logDomainAllowlist = {
+  '02yun.top',
+  'www.gstatic.com',
+  'cp.cloudflare.com',
+};
+
+/// File extensions that make a dotted token a filename, not a domain.
+const _logFileExtensions = {
+  'log',
+  'json',
+  'txt',
+  'exe',
+  'apk',
+  'dll',
+  'so',
+  'srs',
+  'db',
+  'tmp',
+  'zip',
+  'png',
+  'jpg',
+  'yaml',
+  'yml',
+  'toml',
+  'conf',
+  'ini',
+  'dat',
+};
+
+/// Strip credentials/tokens/UUIDs/node addresses (domains, IPv4,
+/// IPv6, JSON-quoted values, URL userinfo) from log text before
+/// showing or copying it. Native side sanitizes too; this is belt
+/// and braces for anything that reaches Dart (P1-14).
 String sanitizeLog(String raw) {
   var s = raw;
-  s = s.replaceAll(RegExp(r'Bearer\s+\S+', caseSensitive: false), 'Bearer ***');
+  // URL userinfo: scheme://user:pass@host
+  s = s.replaceAllMapped(
+    RegExp(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@'),
+    (m) => '${m[1]}***@',
+  );
+  s = s.replaceAllMapped(
+    RegExp(r'(Bearer|Basic)\s+\S+', caseSensitive: false),
+    (m) => '${m[1]} ***',
+  );
+  // JSON / quoted forms first: "password":"x", 'token': 'x',
+  // password="x". Covers short secrets too, because the key names
+  // the value as sensitive regardless of length.
+  s = s.replaceAllMapped(
+    RegExp(
+      '["\']?(password|passwd|token|secret|credential|uuid|public_key|'
+      'short_id|pbk|sid|authorization|server_name|server|host|sni|obfs)'
+      '["\']?\\s*[:=]\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s,}\\]]+)',
+      caseSensitive: false,
+    ),
+    (m) => '${m[1]}: ***',
+  );
+  // Bare "key value" / "key: value" forms for credential keys.
   s = s.replaceAllMapped(
     RegExp(
       r'(password|passwd|token|secret|credential|uuid|public_key|short_id|pbk|sid|authorization)(\s*[:=]\s*|\s+)(\S+)',
@@ -245,6 +314,28 @@ String sanitizeLog(String raw) {
     ),
     '***uuid***',
   );
+  // IPv6: bracketed first, then bare (at least two colons). Keep
+  // loopback for diagnostics.
+  s = s.replaceAllMapped(
+    RegExp(r'\[([0-9a-fA-F:]*:[0-9a-fA-F:.]+)\]'),
+    (m) => m[1] == '::1' ? m[0]! : '[***ip***]',
+  );
+  s = s.replaceAllMapped(
+    RegExp(
+      r'\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b|::(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{1,4}\b',
+    ),
+    (m) {
+      final v = m[0]!;
+      if (v == '::1') return v;
+      // Don't eat clock times (01:34:51): a bare address either has
+      // '::', a hex letter, or at least four groups.
+      final groups = v.split(':').where((g) => g.isNotEmpty).length;
+      if (!v.contains('::') && !v.contains(RegExp(r'[a-fA-F]')) && groups < 4) {
+        return v;
+      }
+      return '***ip***';
+    },
+  );
   s = s.replaceAllMapped(RegExp(r'\b(\d{1,3}\.){3}\d{1,3}\b'), (m) {
     final ip = m[0]!;
     final keep =
@@ -257,6 +348,24 @@ String sanitizeLog(String raw) {
         ip == '223.5.5.5';
     return keep ? ip : '***ip***';
   });
+  // Domains (possible node addresses). Keep the allowlist (and its
+  // subdomains) and filenames.
+  s = s.replaceAllMapped(
+    RegExp(
+      r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\b',
+    ),
+    (m) {
+      final d = m[0]!.toLowerCase();
+      final tld = d.split('.').last;
+      if (_logFileExtensions.contains(tld)) return m[0]!;
+      for (final ok in _logDomainAllowlist) {
+        if (d == ok || d.endsWith('.$ok')) return m[0]!;
+      }
+      return '***host***';
+    },
+  );
+  // Long opaque tokens, plus bare hex of clash-secret length (24+).
+  s = s.replaceAllMapped(RegExp(r'\b[0-9a-fA-F]{24,}\b'), (m) => '***');
   s = s.replaceAllMapped(RegExp(r'[A-Za-z0-9_\-+/=]{32,}'), (m) {
     final v = m[0]!;
     final mixed =
@@ -264,6 +373,55 @@ String sanitizeLog(String raw) {
     return mixed ? '***' : v;
   });
   return s;
+}
+
+/// Keep only the tail of [text] within [maxChars]/[maxLines],
+/// prefixed with an honest truncation note (P1-14).
+String truncateLog(String text, {int maxChars = 60000, int maxLines = 800}) {
+  var lines = text.split('\n');
+  var truncated = false;
+  if (lines.length > maxLines) {
+    lines = lines.sublist(lines.length - maxLines);
+    truncated = true;
+  }
+  var out = lines.join('\n');
+  if (out.length > maxChars) {
+    out = out.substring(out.length - maxChars);
+    final nl = out.indexOf('\n');
+    if (nl >= 0) out = out.substring(nl + 1);
+    truncated = true;
+  }
+  if (!truncated) return out;
+  return '（日志太长，只保留最后 $maxLines 行以内，前面已省略）\n$out';
+}
+
+/// Assemble the shareable log text: a small context header (app
+/// version, time, node name, route mode, health — never any secret
+/// or node address) plus the sanitized, truncated body.
+String formatLogExport({
+  required String appVersion,
+  required DateTime time,
+  required String nodeLabel,
+  required String modeLabel,
+  required String healthLabel,
+  required String body,
+}) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  final stamp =
+      '${time.year}-${two(time.month)}-${two(time.day)} '
+      '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  final header = [
+    '02 云连接日志',
+    '版本：$appVersion',
+    '时间：$stamp',
+    '节点：$nodeLabel',
+    '模式：$modeLabel',
+    '状态：$healthLabel',
+    '（密码、令牌和节点地址已自动隐藏）',
+    '----------------------------------------',
+  ].join('\n');
+  final clean = truncateLog(sanitizeLog(body)).trim();
+  return '$header\n${clean.isEmpty ? '（暂无日志）' : clean}';
 }
 
 class CoreException implements Exception {
@@ -278,13 +436,25 @@ class CoreException implements Exception {
 class ClashApi {
   final String secret;
   final int port;
-  final http.Client _client = http.Client();
-  ClashApi(this.secret, {this.port = SingBoxConfig.clashApiPort});
+  final http.Client _client;
+  ClashApi(
+    this.secret, {
+    this.port = SingBoxConfig.clashApiPort,
+    http.Client? client,
+  }) : _client = client ?? http.Client();
 
   static String newSecret() {
     final r = Random.secure();
     return List.generate(24, (_) => r.nextInt(16).toRadixString(16)).join();
   }
+
+  /// Latency probe targets, tried in order. The second is only used
+  /// when the first yields no usable result at all, so one blocked
+  /// probe host cannot make every node look dead (P1-12).
+  static const latencyTargets = [
+    'https://www.gstatic.com/generate_204',
+    'https://cp.cloudflare.com/generate_204',
+  ];
 
   Uri _uri(String path) => Uri.parse('http://127.0.0.1:$port$path');
 
@@ -304,30 +474,61 @@ class ClashApi {
     }
   }
 
-  /// Current selector choice + per-node latency history (ms, null =
-  /// untested/timeout).
-  Future<({String? current, Map<String, int?> latency})> proxies() async {
+  /// Selector state + per-node latency history.
+  ///
+  /// [current] is the selector's actual `now` (a node name or the
+  /// auto group tag); [autoNow] is the auto group's actual current
+  /// outbound. The UI must label the current node from these, not
+  /// from whichever latency happens to be smallest (P1-12).
+  /// [latencyAt] carries each history entry's timestamp when the
+  /// core reports one, so stale values can be marked as such.
+  Future<
+    ({
+      String? current,
+      String? autoNow,
+      Map<String, int?> latency,
+      Map<String, DateTime?> latencyAt,
+    })
+  >
+  proxies() async {
     final r = await _client
         .get(_uri('/proxies'), headers: _headers)
         .timeout(const Duration(seconds: 5));
     if (r.statusCode != 200) throw CoreException('核心控制接口异常');
-    final data = (jsonDecode(utf8.decode(r.bodyBytes)) as Map)
-        .cast<String, dynamic>();
-    final proxies = ((data['proxies'] as Map?) ?? const {});
+    final decoded = jsonDecode(utf8.decode(r.bodyBytes));
+    if (decoded is! Map) throw CoreException('核心控制接口异常');
+    final data = decoded.cast<String, dynamic>();
+    final proxies = data['proxies'] is Map
+        ? (data['proxies'] as Map).cast<String, dynamic>()
+        : const <String, dynamic>{};
     String? current;
+    String? autoNow;
     final latency = <String, int?>{};
+    final latencyAt = <String, DateTime?>{};
     proxies.forEach((name, raw) {
-      final p = (raw as Map).cast<String, dynamic>();
+      if (raw is! Map) return;
+      final p = raw.cast<String, dynamic>();
       if (name == SingBoxConfig.selectorTag) {
-        current = p['now'] as String?;
+        current = p['now'] is String ? p['now'] as String : null;
       }
-      final history = (p['history'] as List?) ?? const [];
-      if (history.isNotEmpty) {
-        final delay = ((history.last as Map)['delay'] as num?)?.toInt();
-        latency[name as String] = (delay == null || delay <= 0) ? null : delay;
+      if (name == SingBoxConfig.autoTag) {
+        autoNow = p['now'] is String ? p['now'] as String : null;
+      }
+      final history = p['history'] is List ? p['history'] as List : const [];
+      if (history.isNotEmpty && history.last is Map) {
+        final last = (history.last as Map).cast<String, dynamic>();
+        final delay = (last['delay'] as num?)?.toInt();
+        latency[name] = (delay == null || delay <= 0) ? null : delay;
+        final t = last['time'];
+        latencyAt[name] = t is String ? DateTime.tryParse(t) : null;
       }
     });
-    return (current: current, latency: latency);
+    return (
+      current: current,
+      autoNow: autoNow,
+      latency: latency,
+      latencyAt: latencyAt,
+    );
   }
 
   Future<void> select(String name) async {
@@ -343,34 +544,63 @@ class ClashApi {
     }
   }
 
-  /// Trigger urltest for the auto group; returns name -> delay ms.
-  Future<Map<String, int?>> testLatency() async {
+  Future<Map<String, int?>> _testLatencyOnce(
+    String target,
+    int timeoutMs,
+  ) async {
     final r = await _client
         .get(
           _uri(
             '/group/${Uri.encodeComponent(SingBoxConfig.autoTag)}/delay'
-            '?url=${Uri.encodeComponent('https://www.gstatic.com/generate_204')}'
-            '&timeout=5000',
+            '?url=${Uri.encodeComponent(target)}'
+            '&timeout=$timeoutMs',
           ),
           headers: _headers,
         )
-        .timeout(const Duration(seconds: 8));
+        .timeout(Duration(milliseconds: timeoutMs + 2500));
     if (r.statusCode != 200) throw CoreException('延迟测试失败');
-    final data = (jsonDecode(utf8.decode(r.bodyBytes)) as Map)
-        .cast<String, dynamic>();
-    return data.map((k, v) {
+    final decoded = jsonDecode(utf8.decode(r.bodyBytes));
+    if (decoded is! Map) throw CoreException('延迟测试失败');
+    return decoded.cast<String, dynamic>().map((k, v) {
       final d = (v as num?)?.toInt();
       return MapEntry(k, (d == null || d <= 0) ? null : d);
     });
   }
 
+  /// Trigger urltest for the auto group; returns name -> delay ms
+  /// (null = that node timed out). Falls back to the second probe
+  /// target when the first errors or every node times out.
+  Future<Map<String, int?>> testLatency({int timeoutMs = 3000}) async {
+    Object? firstError;
+    Map<String, int?>? first;
+    try {
+      first = await _testLatencyOnce(latencyTargets.first, timeoutMs);
+      if (first.values.any((v) => v != null)) return first;
+    } catch (e) {
+      firstError = e;
+    }
+    try {
+      final second = await _testLatencyOnce(latencyTargets[1], timeoutMs);
+      if (second.values.any((v) => v != null) || first == null) {
+        return second;
+      }
+      return first;
+    } catch (_) {
+      if (first != null) return first;
+      throw firstError ?? CoreException('延迟测试失败');
+    }
+  }
+
+  /// Session traffic totals. Throws when the interface is
+  /// unreachable instead of returning a fake (0, 0) (P0-4).
   Future<({int up, int down})> trafficTotals() async {
     final r = await _client
         .get(_uri('/connections'), headers: _headers)
         .timeout(const Duration(seconds: 5));
-    if (r.statusCode != 200) return (up: 0, down: 0);
-    final data = (jsonDecode(utf8.decode(r.bodyBytes)) as Map)
-        .cast<String, dynamic>();
+    if (r.statusCode != 200) throw CoreException('流量读不到');
+    final decoded = jsonDecode(utf8.decode(r.bodyBytes));
+    if (decoded is! Map) throw CoreException('流量读不到');
+    final data = decoded.cast<String, dynamic>();
     return (
       up: (data['uploadTotal'] as num?)?.toInt() ?? 0,
       down: (data['downloadTotal'] as num?)?.toInt() ?? 0,

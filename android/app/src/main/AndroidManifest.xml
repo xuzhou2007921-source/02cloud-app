@@ -48,9 +48,12 @@
                 android:value="VPN tunnel for 02 Cloud proxy client" />
         </service>
 
+        <!-- exported=false: BOOT_COMPLETED / MY_PACKAGE_REPLACED are
+             protected system broadcasts and still reach a non-exported
+             receiver, while other apps cannot trigger a restore. -->
         <receiver
             android:name=".BootReceiver"
-            android:exported="true"
+            android:exported="false"
             android:enabled="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

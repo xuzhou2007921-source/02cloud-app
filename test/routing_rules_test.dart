@@ -14,16 +14,19 @@ const _nodes = [_hy2];
 
 void main() {
   group('RoutingRules sanitization & safeguard', () {
-    test('always preserves 02yun.top in direct_domains even if server omits it', () {
-      final rules = RoutingRules.tryFromJson({
-        'direct_domains': <String>[],
-        'proxy_domains': ['openai.com'],
-        'rules_version': 2,
-      })!;
-      expect(rules.directDomains, ['02yun.top']);
-      expect(rules.proxyDomains, ['openai.com']);
-      expect(rules.rulesVersion, 2);
-    });
+    test(
+      'always preserves 02yun.top in direct_domains even if server omits it',
+      () {
+        final rules = RoutingRules.tryFromJson({
+          'direct_domains': <String>[],
+          'proxy_domains': ['openai.com'],
+          'rules_version': 2,
+        })!;
+        expect(rules.directDomains, ['02yun.top']);
+        expect(rules.proxyDomains, ['openai.com']);
+        expect(rules.rulesVersion, 2);
+      },
+    );
 
     test('never allows 02yun.top or direct domains into proxy_domains', () {
       final rules = RoutingRules.tryFromJson({
@@ -35,43 +38,112 @@ void main() {
       expect(rules.proxyDomains, ['claude.ai']);
     });
 
-    test('filters invalid domains, lowercases, deduplicates, and caps at 200', () {
-      final many = [
-        '  Example.COM ',
-        'example.com',
-        'http://bad.com',
-        'https://bad.com/path',
-        '*.wildcard.com',
-        'bad.com:443',
-        '1.2.3.4',
-        'localhost',
-        'has space.com',
-        '',
-        for (var i = 0; i < 250; i++) 'd$i.test.org',
-      ];
-      final rules = RoutingRules.tryFromJson({
-        'direct_domains': many,
-        'proxy_domains': many,
-        'rules_version': 4,
+    test(
+      'filters invalid domains, lowercases, deduplicates, and caps at 200',
+      () {
+        final many = [
+          '  Example.COM ',
+          'example.com',
+          'http://bad.com',
+          'https://bad.com/path',
+          '*.wildcard.com',
+          'bad.com:443',
+          '1.2.3.4',
+          'localhost',
+          'has space.com',
+          '',
+          for (var i = 0; i < 250; i++) 'd$i.test.org',
+        ];
+        final rules = RoutingRules.tryFromJson({
+          'direct_domains': many,
+          'proxy_domains': many,
+          'rules_version': 4,
+        })!;
+        expect(rules.directDomains.length, RoutingRules.maxDomainsPerList);
+        expect(rules.directDomains.first, '02yun.top');
+        expect(rules.directDomains, contains('example.com'));
+        expect(rules.directDomains.any((d) => d.contains('bad.com')), isFalse);
+        expect(rules.directDomains.any((d) => d.contains('*')), isFalse);
+        expect(rules.directDomains.contains('1.2.3.4'), isFalse);
+        // Since all valid domains from `many` landed in direct, proxy must exclude them.
+        expect(rules.proxyDomains.contains('example.com'), isFalse);
+      },
+    );
+
+    test(
+      'returns null when routing block is missing or unrelated (keeps cache)',
+      () {
+        expect(RoutingRules.tryFromJson(null), isNull);
+        expect(RoutingRules.tryFromJson(<String, dynamic>{}), isNull);
+        final me = MeInfo.fromJson({
+          'user': {'username': 'tester'},
+          'client_config': {'support_qq': '3309259623'},
+        });
+        expect(me.clientConfig.routing, isNull);
+      },
+    );
+
+    test('missing list field is not treated as clearing that list', () {
+      // Only one list delivered -> keep cache (null), never wipe the
+      // other list.
+      expect(
+        RoutingRules.tryFromJson({
+          'proxy_domains': ['openai.com'],
+          'rules_version': 9,
+        }),
+        isNull,
+      );
+      expect(
+        RoutingRules.tryFromJson({
+          'direct_domains': ['example.cn'],
+          'rules_version': 9,
+        }),
+        isNull,
+      );
+      expect(RoutingRules.tryFromJson({'rules_version': 9}), isNull);
+      // Explicit empty lists are a real delivery and do apply.
+      final cleared = RoutingRules.tryFromJson({
+        'direct_domains': <String>[],
+        'proxy_domains': <String>[],
+        'rules_version': 9,
       })!;
-      expect(rules.directDomains.length, RoutingRules.maxDomainsPerList);
-      expect(rules.directDomains.first, '02yun.top');
-      expect(rules.directDomains, contains('example.com'));
-      expect(rules.directDomains.any((d) => d.contains('bad.com')), isFalse);
-      expect(rules.directDomains.any((d) => d.contains('*')), isFalse);
-      expect(rules.directDomains.contains('1.2.3.4'), isFalse);
-      // Since all valid domains from `many` landed in direct, proxy must exclude them.
-      expect(rules.proxyDomains.contains('example.com'), isFalse);
+      expect(cleared.directDomains, ['02yun.top']);
+      expect(cleared.proxyDomains, isEmpty);
     });
 
-    test('returns null when routing block is missing or unrelated (keeps cache)', () {
-      expect(RoutingRules.tryFromJson(null), isNull);
-      expect(RoutingRules.tryFromJson(<String, dynamic>{}), isNull);
-      final me = MeInfo.fromJson({
-        'user': {'username': 'tester'},
-        'client_config': {'support_qq': '3309259623'},
-      });
-      expect(me.clientConfig.routing, isNull);
+    test('version edge cases: v0 change applies, downgrade never applies', () {
+      final v0a = RoutingRules.sanitized(
+        directDomains: ['02yun.top'],
+        proxyDomains: [],
+        rulesVersion: 0,
+      );
+      final v0b = RoutingRules.sanitized(
+        directDomains: ['02yun.top', 'example.cn'],
+        proxyDomains: [],
+        rulesVersion: 0,
+      );
+      expect(v0a.shouldApplyUpdate(v0b), isTrue);
+      expect(v0a.shouldApplyUpdate(v0a), isFalse);
+
+      final v5 = RoutingRules.sanitized(
+        directDomains: ['02yun.top', 'example.cn'],
+        proxyDomains: [],
+        rulesVersion: 5,
+      );
+      final v3 = RoutingRules.sanitized(
+        directDomains: ['02yun.top'],
+        proxyDomains: ['openai.com'],
+        rulesVersion: 3,
+      );
+      expect(v5.shouldApplyUpdate(v3), isFalse);
+      expect(v3.shouldApplyUpdate(v5), isTrue);
+      // Same version, same domains in different order: no reconnect.
+      final v5reordered = RoutingRules.sanitized(
+        directDomains: ['example.cn', '02yun.top'],
+        proxyDomains: [],
+        rulesVersion: 5,
+      );
+      expect(v5.shouldApplyUpdate(v5reordered), isFalse);
     });
   });
 
@@ -92,8 +164,23 @@ void main() {
       );
       final dnsRules = ((c['dns'] as Map)['rules'] as List)
           .cast<Map<String, dynamic>>();
-      expect(dnsRules.first['domain_suffix'], ['02yun.top', 'custom-direct.cn']);
-      expect(dnsRules.first['server'], 'direct-dns');
+      // Direct domains: evaluate primary, respond on NOERROR, else
+      // fall back to the backup resolver.
+      final evaluate = dnsRules.firstWhere((r) => r['action'] == 'evaluate');
+      expect(evaluate['domain_suffix'], ['02yun.top', 'custom-direct.cn']);
+      expect(evaluate['server'], 'direct-dns');
+      final respond = dnsRules.firstWhere((r) => r['action'] == 'respond');
+      expect(respond['match_response'], 'direct-primary');
+      expect(respond['response_rcode'], 'NOERROR');
+      expect(
+        dnsRules.any(
+          (r) =>
+              (r['domain_suffix'] as List?)?.contains('custom-direct.cn') ==
+                  true &&
+              r['server'] == 'direct-dns-backup',
+        ),
+        isTrue,
+      );
       expect(
         dnsRules.any(
           (r) =>
@@ -107,7 +194,8 @@ void main() {
           .cast<Map<String, dynamic>>();
       final directIdx = routeRules.indexWhere(
         (r) =>
-            (r['domain_suffix'] as List?)?.contains('custom-direct.cn') == true &&
+            (r['domain_suffix'] as List?)?.contains('custom-direct.cn') ==
+                true &&
             r['outbound'] == 'direct',
       );
       final proxyIdx = routeRules.indexWhere(
@@ -123,37 +211,58 @@ void main() {
       expect(cnIdx, greaterThan(proxyIdx));
     });
 
-    test('global mode: direct_domains still direct, proxy_domains rule omitted', () {
-      final c = SingBoxConfig.build(
-        nodes: _nodes,
-        mode: RouteMode.global,
-        clashSecret: 'x',
-        routing: custom,
-      );
-      final dnsRules = ((c['dns'] as Map)['rules'] as List)
-          .cast<Map<String, dynamic>>();
-      expect(dnsRules.first['domain_suffix'], ['02yun.top', 'custom-direct.cn']);
-      expect(dnsRules.first['server'], 'direct-dns');
+    test(
+      'global mode: only mandatory 02yun.top direct, delivered lists omitted',
+      () {
+        final c = SingBoxConfig.build(
+          nodes: _nodes,
+          mode: RouteMode.global,
+          clashSecret: 'x',
+          routing: custom,
+        );
+        final dnsRules = ((c['dns'] as Map)['rules'] as List)
+            .cast<Map<String, dynamic>>();
+        // Delivered direct domains must not leak into global mode DNS:
+        // every direct-domain DNS rule carries only 02yun.top.
+        for (final r in dnsRules) {
+          final suffixes = (r['domain_suffix'] as List?)?.cast<String>();
+          if (suffixes != null) {
+            expect(suffixes, isNot(contains('custom-direct.cn')));
+            expect(suffixes, isNot(contains('openai.com')));
+          }
+        }
+        final evaluate = dnsRules.firstWhere((r) => r['action'] == 'evaluate');
+        expect(evaluate['domain_suffix'], ['02yun.top']);
+        expect(evaluate['server'], 'direct-dns');
 
-      final routeRules = ((c['route'] as Map)['rules'] as List)
-          .cast<Map<String, dynamic>>();
-      expect(
-        routeRules.any(
-          (r) =>
-              (r['domain_suffix'] as List?)?.contains('custom-direct.cn') == true &&
-              r['outbound'] == 'direct',
-        ),
-        isTrue,
-      );
-      expect(
-        routeRules.any(
-          (r) =>
-              (r['domain_suffix'] as List?)?.contains('openai.com') == true &&
-              r['outbound'] == 'proxy',
-        ),
-        isFalse,
-      );
-    });
+        final routeRules = ((c['route'] as Map)['rules'] as List)
+            .cast<Map<String, dynamic>>();
+        expect(
+          routeRules.any(
+            (r) =>
+                (r['domain_suffix'] as List?)?.contains('02yun.top') == true &&
+                r['outbound'] == 'direct',
+          ),
+          isTrue,
+        );
+        expect(
+          routeRules.any(
+            (r) =>
+                (r['domain_suffix'] as List?)?.contains('custom-direct.cn') ==
+                true,
+          ),
+          isFalse,
+        );
+        expect(
+          routeRules.any(
+            (r) =>
+                (r['domain_suffix'] as List?)?.contains('openai.com') == true &&
+                r['outbound'] == 'proxy',
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('applyRoutingUpdate cache fallback, hot-reload, and rollback', () {
@@ -201,22 +310,25 @@ void main() {
       expect(reconnected, 0);
     });
 
-    test('connected update reconnects with new rules and reports notice', () async {
-      final applied = <int>[];
-      final out = await applyRoutingUpdate(
-        current: v1,
-        incoming: v2,
-        isConnected: true,
-        saveCache: (_) async {},
-        reconnectWith: (r) async => applied.add(r.rulesVersion),
-      );
-      expect(out.changed, isTrue);
-      expect(out.reconnected, isTrue);
-      expect(out.rolledBack, isFalse);
-      expect(out.activeRules.rulesVersion, 2);
-      expect(applied, [2]);
-      expect(out.notice, contains('v2'));
-    });
+    test(
+      'connected update reconnects with new rules and reports notice',
+      () async {
+        final applied = <int>[];
+        final out = await applyRoutingUpdate(
+          current: v1,
+          incoming: v2,
+          isConnected: true,
+          saveCache: (_) async {},
+          reconnectWith: (r) async => applied.add(r.rulesVersion),
+        );
+        expect(out.changed, isTrue);
+        expect(out.reconnected, isTrue);
+        expect(out.rolledBack, isFalse);
+        expect(out.activeRules.rulesVersion, 2);
+        expect(applied, [2]);
+        expect(out.notice, contains('v2'));
+      },
+    );
 
     test('connected update rolls back cleanly when reconnect fails', () async {
       final savedVersions = <int>[];

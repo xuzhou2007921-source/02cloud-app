@@ -61,7 +61,7 @@ class MainActivity : FlutterActivity() {
                         val coreTail = try {
                             if (coreFile.exists()) {
                                 CoreLog.sanitize(
-                                    coreFile.readLines().takeLast(300)
+                                    coreFile.readLines().takeLast(1500)
                                         .joinToString("\n")
                                 )
                             } else ""

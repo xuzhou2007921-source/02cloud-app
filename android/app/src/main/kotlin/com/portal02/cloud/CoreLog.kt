@@ -15,10 +15,21 @@ import java.util.Locale
  */
 object CoreLog {
     private const val TAG = "02CloudVpn"
-    private const val MAX_BYTES = 512 * 1024
+    // 2 MiB (was 512 KiB): a night of reconnect attempts used to rotate
+    // away exactly the lines needed to diagnose the failure.
+    private const val MAX_BYTES = 2 * 1024 * 1024
+    // Debug lines from the core can arrive in floods; cap how many reach
+    // the file per minute so they cannot rotate away info/warn/error
+    // lines. Dropped lines are counted and summarized, not silent.
+    private const val DEBUG_FILE_LIMIT_PER_MINUTE = 60
+    private const val DEBUG_MAX_CHARS = 600
     private val lock = Any()
     @Volatile private var file: File? = null
     private val timeFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
+    // Guarded by lock.
+    private var debugWindowStartMs = 0L
+    private var debugWrittenInWindow = 0
+    private var debugDroppedInWindow = 0
 
     fun init(ctx: Context) {
         if (file == null) {
@@ -34,7 +45,7 @@ object CoreLog {
         append("E", if (t == null) msg else "$msg: ${t.javaClass.simpleName}: ${t.message}")
         if (t != null) append("E", Log.getStackTraceString(t).take(4000))
     }
-    fun d(msg: String) = append("D", msg)
+    fun d(msg: String) = append("D", msg.take(DEBUG_MAX_CHARS))
 
     private fun append(level: String, msg: String) {
         val clean = sanitize(msg)
@@ -50,6 +61,10 @@ object CoreLog {
         val f = file ?: return
         synchronized(lock) {
             try {
+                if (level == "D" && !debugBudgetAvailableLocked()) {
+                    // Still in logcat above; just not written to file.
+                    return
+                }
                 if (f.exists() && f.length() > MAX_BYTES) {
                     val tail = f.readText().takeLast(MAX_BYTES / 2)
                     f.writeText(tail.substringAfter('\n', tail))
@@ -60,8 +75,43 @@ object CoreLog {
         }
     }
 
+    /**
+     * True when this debug line may be written to the file. Must be
+     * called under [lock]. When a new minute window starts and the
+     * previous one dropped lines, a summary line is written first so
+     * the gap is visible in exported logs.
+     */
+    private fun debugBudgetAvailableLocked(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - debugWindowStartMs >= 60_000L) {
+            val dropped = debugDroppedInWindow
+            debugWindowStartMs = now
+            debugWrittenInWindow = 0
+            debugDroppedInWindow = 0
+            if (dropped > 0) {
+                val f = file
+                if (f != null) {
+                    try {
+                        f.appendText(
+                            "${timeFmt.format(Date())} I " +
+                                "debug log rate limit: $dropped lines not written to file\n"
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        return if (debugWrittenInWindow < DEBUG_FILE_LIMIT_PER_MINUTE) {
+            debugWrittenInWindow++
+            true
+        } else {
+            debugDroppedInWindow++
+            false
+        }
+    }
+
     /** Last [maxLines] lines, re-sanitized on the way out. */
-    fun readTail(maxLines: Int = 400): String {
+    fun readTail(maxLines: Int = 2000): String {
         val f = file ?: return ""
         return try {
             synchronized(lock) {
