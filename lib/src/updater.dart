@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -20,12 +22,25 @@ import 'sha256.dart';
 /// and makes the download future throw 已取消下载.
 class UpdateDownloadCancel {
   bool _cancelled = false;
-  void Function()? _onCancel;
+  final _listeners = <void Function()>[];
   bool get cancelled => _cancelled;
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+    } else {
+      _listeners.add(listener);
+    }
+  }
+
+  void removeListener(void Function() listener) =>
+      _listeners.remove(listener);
   void cancel() {
     if (_cancelled) return;
     _cancelled = true;
-    _onCancel?.call();
+    for (final listener in List.of(_listeners)) {
+      listener();
+    }
+    _listeners.clear();
   }
 }
 
@@ -49,7 +64,7 @@ class Updater {
   /// Mirror path for the update: the domestic mirror endpoint on
   /// 02yun.top, which 302-redirects (signed, short-lived) to the
   /// Huawei mirror. Null when the download path is not a plain
-  /// /downloads/<file> name.
+  /// /downloads/ file name.
   static String? mirrorPathFor(ClientUpdate update) {
     final name = update.downloadPath.split('/').last;
     if (!update.downloadPath.startsWith('/downloads/') ||
@@ -60,14 +75,76 @@ class Updater {
     return '/download-mirror/$name';
   }
 
-  /// Download [update] to a temp file, reporting (received, total)
-  /// bytes. Tries the domestic mirror first (in-app update over the
-  /// Singapore path was painfully slow), then falls back to the
-  /// original /downloads/ path on any mirror failure. The mirror is
-  /// plain HTTP, so SHA-256 verification is mandatory either way and
-  /// a mismatch never installs — it triggers the fallback instead.
+  /// Chunk size for the multi-source download. 1 MiB keeps the
+  /// per-chunk redirect overhead (mirror/GitHub 302s) negligible
+  /// while still letting fast sources steal work from slow ones.
+  static const chunkSize = 1024 * 1024;
+
+  /// Parallel connections across all sources. Measured 2026-12-31:
+  /// the domestic mirror caps around 10 Mbps however many
+  /// connections, the Singapore origin roughly doubles with many
+  /// connections, GitHub gains ~1/3 — so the win is spreading
+  /// chunks over sources, not piling onto one.
+  static const workerCount = 6;
+
+  /// GitHub Releases URL for this build, or null when the version /
+  /// file name do not look like a release asset. The repo is
+  /// public; Windows packages are uploaded by CI, the Android APK
+  /// is added at release time. A missing asset just 404s and that
+  /// source is dropped for the rest of the download. The login
+  /// token is never sent to GitHub.
+  static Uri? githubUrlFor(ClientUpdate update) {
+    final name = update.downloadPath.split('/').last;
+    if (!RegExp(r'^\d+\.\d+\.\d+$').hasMatch(update.version) ||
+        name.isEmpty ||
+        name.contains('..') ||
+        name.contains('/')) {
+      return null;
+    }
+    return Uri.parse(
+      'https://github.com/xuzhou2007921-source/02cloud-app'
+      '/releases/download/v${update.version}/$name',
+    );
+  }
+
+  /// Sources for the multi-source download, fastest-expected
+  /// first: domestic mirror, Singapore origin, GitHub Releases.
+  /// Only the two 02yun.top sources carry the login token, and
+  /// even there it is dropped on the redirect off-site.
+  static List<({String name, Uri uri, bool useToken})> downloadSources(
+    ClientUpdate update,
+  ) {
+    final sources = <({String name, Uri uri, bool useToken})>[];
+    final mirrorPath = mirrorPathFor(update);
+    if (mirrorPath != null) {
+      sources.add((
+        name: 'mirror',
+        uri: Uri.parse('${PortalApi.baseUrl}$mirrorPath'),
+        useToken: true,
+      ));
+    }
+    sources.add((
+      name: 'origin',
+      uri: Uri.parse('${PortalApi.baseUrl}${update.downloadPath}'),
+      useToken: true,
+    ));
+    final github = githubUrlFor(update);
+    if (github != null) {
+      sources.add((name: 'github', uri: github, useToken: false));
+    }
+    return sources;
+  }
+
+  /// Download `update` to a temp file, reporting (received, total)
+  /// bytes. Multi-source: mirror + origin + GitHub in parallel,
+  /// workers dynamically claim 1 MiB chunks (Range requests), a
+  /// failing source's chunks are retried on the others, and a
+  /// partial download resumes from the chunks already on disk.
+  /// The mirror is plain HTTP and GitHub is public, so SHA-256
+  /// verification is mandatory and a mismatch never installs.
   /// Throws [PortalException] with a plain-language message on
-  /// failure; the partial/mismatched file is deleted.
+  /// failure; the partial file is kept for resume except on hash
+  /// mismatch, where it is deleted as corrupt.
   static Future<File> download(
     String token,
     ClientUpdate update, {
@@ -81,38 +158,46 @@ class Updater {
     final ext = Platform.isWindows ? 'exe' : 'apk';
     final file = File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}'
-      '02cloud-update-${update.version}.$ext',
+      '02cloud-update-${update.version}+${update.buildCode ?? 0}.$ext',
     );
     final client = clientOverride ?? http.Client();
-    // Abort promptly on cancel even if the stream stalls: closing
-    // the client breaks the in-flight request.
-    cancel?._onCancel = () => client.close();
+    // Abort promptly on cancel even if a stream stalls: closing
+    // the client breaks the in-flight requests.
+    void closeClient() => client.close();
+    cancel?.addListener(closeClient);
     try {
-      final mirrorPath = mirrorPathFor(update);
-      if (mirrorPath != null) {
-        try {
-          return await _downloadFrom(
-            client,
-            Uri.parse('${PortalApi.baseUrl}$mirrorPath'),
-            token: token,
-            update: update,
-            file: file,
-            onProgress: onProgress,
-            cancel: cancel,
-          );
-        } on PortalException catch (e) {
-          // Auth expiry and user cancel are not mirror failures.
-          if (e.status == 401 || (cancel?.cancelled ?? false)) {
-            rethrow;
+      if (update.size <= 0) {
+        // Unknown size: no chunking possible, old sequential path
+        // (mirror first, origin fallback).
+        final mirrorPath = mirrorPathFor(update);
+        if (mirrorPath != null) {
+          try {
+            return await _downloadFrom(
+              client,
+              Uri.parse('${PortalApi.baseUrl}$mirrorPath'),
+              token: token,
+              update: update,
+              file: file,
+              onProgress: onProgress,
+              cancel: cancel,
+            );
+          } on PortalException catch (e) {
+            if (e.status == 401 || (cancel?.cancelled ?? false)) rethrow;
+            onProgress(0, update.size);
           }
-          // Mirror failed (network, hash mismatch, incomplete):
-          // fall through to the Singapore origin below.
-          onProgress(0, update.size);
         }
+        return await _downloadFrom(
+          client,
+          Uri.parse('${PortalApi.baseUrl}${update.downloadPath}'),
+          token: token,
+          update: update,
+          file: file,
+          onProgress: onProgress,
+          cancel: cancel,
+        );
       }
-      return await _downloadFrom(
+      return await _downloadMultiSource(
         client,
-        Uri.parse('${PortalApi.baseUrl}${update.downloadPath}'),
         token: token,
         update: update,
         file: file,
@@ -120,9 +205,324 @@ class Updater {
         cancel: cancel,
       );
     } finally {
-      cancel?._onCancel = null;
+      cancel?.removeListener(closeClient);
       if (clientOverride == null) client.close();
     }
+  }
+
+  /// Auth preflight: one Range request to a portal source so an
+  /// expired login fails fast with 401 instead of quietly
+  /// downloading the public GitHub copy. Any other outcome
+  /// (mirror down, 410, network error) just proceeds — the chunk
+  /// workers sort it out per source.
+  static Future<void> _preflightAuth(
+    http.Client client,
+    String token,
+    ClientUpdate update,
+    UpdateDownloadCancel? cancel,
+  ) async {
+    final sources = downloadSources(update).where((s) => s.useToken);
+    if (sources.isEmpty) return;
+    try {
+      final (resp, _) = await _sendFollowing(
+        client,
+        sources.first.uri,
+        token: token,
+        range: 'bytes=0-0',
+      );
+      unawaited(resp.stream.listen(null).cancel().catchError((_) {}));
+      if (resp.statusCode == 401) {
+        throw PortalException('登录已过期，请重新登录后再更新', 401);
+      }
+    } on PortalException {
+      rethrow;
+    } catch (_) {
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
+      }
+      // Preflight is best-effort only.
+    }
+  }
+
+  static Future<File> _downloadMultiSource(
+    http.Client client, {
+    required String token,
+    required ClientUpdate update,
+    required File file,
+    required void Function(int received, int total) onProgress,
+    UpdateDownloadCancel? cancel,
+  }) async {
+    await _preflightAuth(client, token, update, cancel);
+    final total = update.size;
+    final chunkCount = (total + chunkSize - 1) ~/ chunkSize;
+    int chunkLength(int i) =>
+        math.min(chunkSize, total - i * chunkSize);
+    final partFile = File('${file.path}.part');
+    final metaFile = File('${file.path}.part.json');
+
+    // Resume state: which chunks are already on disk. Only trusted
+    // when version/build/hash/size all match this update.
+    var completed = List<bool>.filled(chunkCount, false);
+    try {
+      if (await partFile.exists() &&
+          await partFile.length() == total &&
+          await metaFile.exists()) {
+        final meta =
+            jsonDecode(await metaFile.readAsString())
+                as Map<String, dynamic>;
+        final chunks = (meta['chunks'] as List?)?.cast<bool>();
+        if (meta['sha256'] == update.sha256 &&
+            meta['size'] == total &&
+            meta['version'] == update.version &&
+            meta['build'] == (update.buildCode ?? 0) &&
+            chunks != null &&
+            chunks.length == chunkCount) {
+          completed = chunks;
+        }
+      }
+    } catch (_) {
+      completed = List<bool>.filled(chunkCount, false);
+    }
+
+    // Append mode: writeOnly would truncate the partial file and
+    // destroy resume state; Dart's append still allows
+    // setPosition + writeFrom at arbitrary offsets.
+    final raf = await partFile.open(mode: FileMode.append);
+    try {
+      if (await raf.length() != total) {
+        await raf.truncate(total);
+        completed = List<bool>.filled(chunkCount, false);
+      }
+      var completedBytes = 0;
+      for (var i = 0; i < chunkCount; i++) {
+        if (completed[i]) completedBytes += chunkLength(i);
+      }
+      final inflight = <int, int>{};
+      var reported = completedBytes;
+      void report() {
+        var sum = completedBytes;
+        for (final v in inflight.values) {
+          sum += v;
+        }
+        if (sum > reported) reported = sum;
+        onProgress(math.min(reported, total), total);
+      }
+
+      Future<void> saveMeta() => metaFile.writeAsString(
+        jsonEncode({
+          'sha256': update.sha256,
+          'size': total,
+          'version': update.version,
+          'build': update.buildCode ?? 0,
+          'chunks': completed,
+        }),
+      );
+      await saveMeta();
+      report();
+
+      // Serialize file writes + meta updates across workers.
+      var writeChain = Future<void>.value();
+      Future<void> writeChunk(int index, List<int> bytes) {
+        final task = writeChain.then((_) async {
+          await raf.setPosition(index * chunkSize);
+          await raf.writeFrom(bytes);
+          await raf.flush();
+          completed[index] = true;
+          completedBytes += bytes.length;
+          inflight.remove(index);
+          await saveMeta();
+          report();
+        });
+        writeChain = task.catchError((_) {});
+        return task;
+      }
+
+      final sources = [
+        for (final s in downloadSources(update)) _Source(s.name, s.uri, s.useToken),
+      ];
+      var nextChunk = 0;
+      var aborted = false;
+      PortalException? failure;
+
+      Future<List<int>> fetchChunk(_Source source, int index) async {
+        final start = index * chunkSize;
+        final length = chunkLength(index);
+        final end = start + length - 1;
+        final (resp, _) = await _sendFollowing(
+          client,
+          source.uri,
+          token: source.useToken ? token : null,
+          range: 'bytes=$start-$end',
+        );
+        if (resp.statusCode == 401 && source.useToken) {
+          unawaited(resp.stream.listen(null).cancel().catchError((_) {}));
+          throw PortalException('登录已过期，请重新登录后再更新', 401);
+        }
+        if (resp.statusCode == 404) {
+          source.dead = true;
+          unawaited(resp.stream.listen(null).cancel().catchError((_) {}));
+          throw _ChunkFailure('404');
+        }
+        if (resp.statusCode != 206 && resp.statusCode != 200) {
+          unawaited(resp.stream.listen(null).cancel().catchError((_) {}));
+          throw _ChunkFailure('${resp.statusCode}');
+        }
+        if (resp.statusCode == 206) {
+          final range = resp.headers['content-range'];
+          final m = range == null
+              ? null
+              : RegExp(r'bytes (\d+)-').firstMatch(range);
+          if (m != null && int.parse(m.group(1)!) != start) {
+            unawaited(resp.stream.listen(null).cancel().catchError((_) {}));
+            throw _ChunkFailure('content-range mismatch');
+          }
+        }
+        // 200 = server ignored Range: slice our window out of the
+        // full body. Correct, just wasteful; our three sources
+        // all honour Range.
+        var toSkip = resp.statusCode == 200 ? start : 0;
+        final buffer = <int>[];
+        final done = Completer<void>();
+        late StreamSubscription<List<int>> sub;
+        void onCancel() {
+          unawaited(sub.cancel());
+          if (!done.isCompleted) {
+            done.completeError(PortalException('已取消下载'));
+          }
+        }
+
+        sub = resp.stream
+            .timeout(const Duration(seconds: 60))
+            .listen(
+              (data) {
+                if (cancel?.cancelled ?? false) return;
+                var chunk = data;
+                if (toSkip > 0) {
+                  if (chunk.length <= toSkip) {
+                    toSkip -= chunk.length;
+                    return;
+                  }
+                  chunk = chunk.sublist(toSkip);
+                  toSkip = 0;
+                }
+                final room = length - buffer.length;
+                if (room <= 0) return;
+                buffer.addAll(
+                  chunk.length > room ? chunk.sublist(0, room) : chunk,
+                );
+                inflight[index] = buffer.length;
+                report();
+                if (buffer.length >= length && !done.isCompleted) {
+                  done.complete();
+                }
+              },
+              onError: (Object e) {
+                if (!done.isCompleted) done.completeError(e);
+              },
+              onDone: () {
+                if (!done.isCompleted) done.complete();
+              },
+              cancelOnError: true,
+            );
+        cancel?.addListener(onCancel);
+        try {
+          await done.future;
+        } finally {
+          cancel?.removeListener(onCancel);
+          await sub.cancel();
+        }
+        if (buffer.length != length) {
+          throw _ChunkFailure('short chunk ${buffer.length}/$length');
+        }
+        return buffer;
+      }
+
+      Future<void> worker(int workerIndex) async {
+        while (!aborted && !(cancel?.cancelled ?? false)) {
+          while (nextChunk < chunkCount && completed[nextChunk]) {
+            nextChunk++;
+          }
+          if (nextChunk >= chunkCount) return;
+          final index = nextChunk++;
+          var done = false;
+          for (var attempt = 0; attempt < 6 && !done; attempt++) {
+            // Rotate sources per attempt, skipping dead ones, so a
+            // failing source's chunk lands on another source.
+            _Source? source;
+            for (var k = 0; k < sources.length; k++) {
+              final candidate =
+                  sources[(workerIndex + attempt + k) % sources.length];
+              if (!candidate.dead) {
+                source = candidate;
+                break;
+              }
+            }
+            if (source == null) break;
+            try {
+              final bytes = await fetchChunk(source, index);
+              await writeChunk(index, bytes);
+              done = true;
+            } on PortalException {
+              rethrow;
+            } catch (e) {
+              inflight.remove(index);
+              if (cancel?.cancelled ?? false) {
+                throw PortalException('已取消下载');
+              }
+              if (attempt < 5) {
+                await Future<void>.delayed(
+                  Duration(milliseconds: 250 * (attempt + 1)),
+                );
+              }
+            }
+          }
+          if (!done) {
+            aborted = true;
+            failure ??= PortalException(
+              '下载失败，请检查网络后重新点更新（已下载的部分会保留，下次接着下）',
+            );
+            throw failure!;
+          }
+        }
+      }
+
+      final workers = math.min(workerCount, chunkCount);
+      try {
+        await Future.wait([
+          for (var i = 0; i < workers; i++) worker(i),
+        ]);
+      } on PortalException {
+        rethrow;
+      } catch (_) {
+        if (cancel?.cancelled ?? false) {
+          throw PortalException('已取消下载');
+        }
+        throw failure ??
+            PortalException('下载失败，请检查网络后重新点更新');
+      }
+      if (cancel?.cancelled ?? false) {
+        throw PortalException('已取消下载');
+      }
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+
+    // Verify the assembled file before it can be installed.
+    final hash = Sha256();
+    await for (final data in partFile.openRead()) {
+      hash.add(data);
+    }
+    if (hash.digestHex() != update.sha256) {
+      await _deleteQuietly(partFile, null);
+      await _deleteQuietly(metaFile, null);
+      throw PortalException('下载的文件对不上，已取消安装，请重新点更新试一次');
+    }
+    await _deleteQuietly(file, null);
+    await partFile.rename(file.path);
+    await _deleteQuietly(metaFile, null);
+    onProgress(total, total);
+    return file;
   }
 
   /// One download attempt from [uri] (02yun.top, Bearer token).
@@ -201,20 +601,18 @@ class Updater {
             cancelOnError: true,
           );
       // Wake up immediately when the user cancels, even mid-stall.
-      final prevOnCancel = cancel?._onCancel;
-      if (cancel != null) {
-        cancel._onCancel = () {
-          prevOnCancel?.call();
-          unawaited(sub?.cancel() ?? Future<void>.value());
-          if (!done.isCompleted) {
-            done.completeError(PortalException('已取消下载'));
-          }
-        };
+      void onCancel() {
+        unawaited(sub?.cancel() ?? Future<void>.value());
+        if (!done.isCompleted) {
+          done.completeError(PortalException('已取消下载'));
+        }
       }
+
+      cancel?.addListener(onCancel);
       try {
         await done.future;
       } finally {
-        if (cancel != null) cancel._onCancel = prevOnCancel;
+        cancel?.removeListener(onCancel);
       }
       if (cancel?.cancelled ?? false) {
         throw PortalException('已取消下载');
@@ -250,10 +648,44 @@ class Updater {
     http.Client client,
     Uri uri, {
     String? token,
+    String? range,
   }) {
     final req = http.Request('GET', uri)..followRedirects = false;
     if (token != null) req.headers['Authorization'] = 'Bearer $token';
+    if (range != null) req.headers['Range'] = range;
     return client.send(req).timeout(const Duration(seconds: 30));
+  }
+
+  /// GET [uri] following up to 3 redirects manually, dropping the
+  /// login token as soon as we leave the original host/scheme
+  /// (mirror is plain HTTP, GitHub redirects to its asset CDN).
+  static Future<(http.StreamedResponse, Uri)> _sendFollowing(
+    http.Client client,
+    Uri uri, {
+    String? token,
+    String? range,
+  }) async {
+    var resp = await _get(client, uri, token: token, range: range);
+    var hops = 0;
+    while (resp.statusCode >= 300 &&
+        resp.statusCode < 400 &&
+        resp.headers['location'] != null &&
+        hops < 3) {
+      final location = resp.headers['location']!;
+      await resp.stream.drain<void>().catchError((_) {});
+      final next = uri.resolve(location);
+      resp = await _get(
+        client,
+        next,
+        token: next.host == uri.host && next.scheme == uri.scheme
+            ? token
+            : null,
+        range: range,
+      );
+      uri = next;
+      hops++;
+    }
+    return (resp, uri);
   }
 
   static Future<void> _deleteQuietly(File file, IOSink? sink) async {
@@ -336,4 +768,23 @@ class Updater {
       '/LOG=$windowsInstallerLogPath',
     ], mode: ProcessStartMode.detached);
   }
+}
+
+
+/// One download source for the multi-source updater. [dead] is set
+/// on 404 (e.g. the Android APK not yet on GitHub Releases) so
+/// workers stop wasting attempts on it.
+class _Source {
+  _Source(this.name, this.uri, this.useToken);
+  final String name;
+  final Uri uri;
+  final bool useToken;
+  bool dead = false;
+}
+
+class _ChunkFailure implements Exception {
+  _ChunkFailure(this.message);
+  final String message;
+  @override
+  String toString() => 'chunk failed: $message';
 }

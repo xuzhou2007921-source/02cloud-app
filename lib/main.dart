@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+305```. Same-version
+/// Build number, matching pubspec's `+306```. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 305;
+const appBuild = 306;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -1296,7 +1296,13 @@ Future<void> _downloadAndInstall(
     return;
   }
   if (!context.mounted) return;
-  final progress = ValueNotifier<(int, int)>((0, update.size));
+  // (received, total, bytesPerSecond) — speed is smoothed here so
+  // the dialog can show the combined multi-source rate.
+  final progress = ValueNotifier<(int, int, double)>((0, update.size, 0));
+  final speedWatch = Stopwatch()..start();
+  var speedLastBytes = -1;
+  var speedLastMs = 0;
+  var speedEma = 0.0;
   final cancel = UpdateDownloadCancel();
   // Download in the background of a progress dialog; the dialog is
   // closed exactly once, when the download finishes or fails.
@@ -1313,7 +1319,20 @@ Future<void> _downloadAndInstall(
   final downloadFuture = Updater.download(
     token,
     update,
-    onProgress: (received, total) => progress.value = (received, total),
+    onProgress: (received, total) {
+      final nowMs = speedWatch.elapsedMilliseconds;
+      if (speedLastBytes < 0) {
+        speedLastBytes = received;
+        speedLastMs = nowMs;
+      } else if (nowMs - speedLastMs >= 500 && received > speedLastBytes) {
+        final instant =
+            (received - speedLastBytes) * 1000 / (nowMs - speedLastMs);
+        speedEma = speedEma == 0 ? instant : speedEma * 0.6 + instant * 0.4;
+        speedLastBytes = received;
+        speedLastMs = nowMs;
+      }
+      progress.value = (received, total, speedEma);
+    },
     cancel: cancel,
   );
   unawaited(
@@ -1324,10 +1343,15 @@ Future<void> _downloadAndInstall(
         canPop: false,
         child: AlertDialog(
           title: Text('正在下载 ${update.version}'),
-          content: ValueListenableBuilder<(int, int)>(
+          content: ValueListenableBuilder<(int, int, double)>(
             valueListenable: progress,
             builder: (_, v, _) {
-              final (received, total) = v;
+              final (received, total, speed) = v;
+              final speedText = speed >= 1024 * 1024
+                  ? ' · ${(speed / 1024 / 1024).toStringAsFixed(1)} MB/s'
+                  : speed >= 1024
+                  ? ' · ${(speed / 1024).toStringAsFixed(0)} KB/s'
+                  : '';
               final ratio = total > 0 ? received / total : null;
               return Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1338,8 +1362,8 @@ Future<void> _downloadAndInstall(
                   Text(
                     total > 0
                         ? '${fmtBytes(received)} / ${fmtBytes(total)}'
-                              '（${(ratio! * 100).toStringAsFixed(0)}%）'
-                        : '已下载 ${fmtBytes(received)}',
+                              '（${(ratio! * 100).toStringAsFixed(0)}%）$speedText'
+                        : '已下载 ${fmtBytes(received)}$speedText',
                   ),
                   const SizedBox(height: 6),
                   const Text('下载完会自动校验，校验通过才会安装。'),

@@ -647,10 +647,16 @@ void main() {
   });
 
   group('Updater download cancel', () {
-    test('cancel aborts promptly and deletes partial file', () async {
-      final controller = StreamController<List<int>>();
-      addTearDown(controller.close);
+    test('cancel aborts promptly and keeps partial for resume', () async {
+      final controllers = <StreamController<List<int>>>[];
+      addTearDown(() async {
+        for (final c in controllers) {
+          await c.close();
+        }
+      });
       final client = MockClient.streaming((req, body) async {
+        final controller = StreamController<List<int>>();
+        controllers.add(controller);
         return http.StreamedResponse(
           controller.stream,
           200,
@@ -672,7 +678,9 @@ void main() {
         cancel: cancel,
         clientOverride: client,
       );
-      controller.add(List.filled(1024, 1));
+      for (final c in controllers) {
+        if (!c.isClosed) c.add(List.filled(1024, 1));
+      }
       await Future<void>.delayed(const Duration(milliseconds: 50));
       cancel.cancel();
       await expectLater(
@@ -685,11 +693,17 @@ void main() {
           ),
         ),
       );
-      final partial = File(
+      final ext = Platform.isWindows ? 'exe' : 'apk';
+      final installed = File(
         '${Directory.systemTemp.path}${Platform.pathSeparator}'
-        '02cloud-update-9.9.9.${Platform.isWindows ? 'exe' : 'apk'}',
+        '02cloud-update-9.9.9+0.$ext',
       );
-      expect(await partial.exists(), isFalse);
+      expect(await installed.exists(), isFalse);
+      // Partial chunks stay on disk so the next attempt resumes.
+      final partial = File('${installed.path}.part');
+      expect(await partial.exists(), isTrue);
+      await partial.delete();
+      await File('${installed.path}.part.json').delete();
     });
   });
 }
