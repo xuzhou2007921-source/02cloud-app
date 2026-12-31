@@ -41,8 +41,18 @@ enum InboundKind {
 /// - DNS: remote DoH through proxy, direct resolver for CN/direct,
 ///   fakeip for A/AAAA in rule/global modes; hijack-dns route action so
 ///   app DNS cannot leak around the tunnel. HTTPS/SVCB queries are
-///   rejected so apps fall back to A/AAAA instead of stalling on
-///   record types the proxy path handles poorly.
+///   rejected only where the answer would be proxied (manual proxy
+///   list, proxied groups, proxied catch-all) so apps fall back to
+///   A/AAAA there, while direct/CN/local names keep their HTTPS
+///   records and QUIC discovery (309). Local hostnames
+///   (localhost, *.local/*.lan/*.home/*.internal, single-label names,
+///   reverse zones) resolve through the system local resolver and
+///   route direct — never hijacked to AliDNS/Google/fakeip (309).
+///   reverse_mapping is on so a connection to a real IP that was
+///   resolved through the hijacked DNS still matches domain rules
+///   (309). Known public DoT/DoH endpoints are rejected in
+///   rule/global modes so app-private DNS cannot bypass fakeip
+///   classification or leak around a direct default (309).
 /// - Direct DNS has a backup server (direct-dns-backup): node
 ///   outbounds alternate their domain_resolver between the two direct
 ///   DoH servers so one dead resolver IP cannot take down every
@@ -94,6 +104,63 @@ class SingBoxConfig {
 
   /// Default local port for the Windows system-proxy (mixed) inbound.
   static const mixedPort = 7890;
+
+  /// 309: suffixes that only ever name LAN/local hosts. They must
+  /// resolve via the system local resolver (router/mDNS/hosts) and
+  /// route direct; sending them to AliDNS/Google leaks the LAN
+  /// hostname and usually returns NXDOMAIN, and fakeip would make
+  /// the LAN device unreachable. None of these is a public TLD.
+  static const localDomainSuffixes = [
+    'local',
+    'lan',
+    'home',
+    'home.arpa',
+    'internal',
+    'intranet',
+    'corp',
+    'in-addr.arpa',
+    'ip6.arpa',
+  ];
+
+  /// 309: well-known public DoH hostnames. An app resolving through
+  /// these inside TLS bypasses the hijacked DNS entirely: later
+  /// connections carry real IPs with no domain to classify, and
+  /// with a direct default the queries leak straight out. Rejected
+  /// in rule/global modes so apps fall back to system DNS (which
+  /// we hijack); direct mode leaves them alone.
+  static const dohDomainSuffixes = [
+    'dns.google',
+    'cloudflare-dns.com',
+    'dns.alidns.com',
+    'doh.pub',
+    'dns.quad9.net',
+    'dns.nextdns.io',
+    'doh.dns.sb',
+    'dns.adguard-dns.com',
+  ];
+
+  /// 309: well-known public resolver IPs (DoH on 443, DoT on 853).
+  /// Same bypass as [dohDomainSuffixes] but addressed by IP, so
+  /// domain rules never see it. Our own DNS servers dial these
+  /// from the core (detour/direct), not through inbound route
+  /// rules, so rejecting inbound traffic to them is safe.
+  static const dohResolverCidrs = [
+    '8.8.8.8/32',
+    '8.8.4.4/32',
+    '1.1.1.1/32',
+    '1.0.0.1/32',
+    '9.9.9.9/32',
+    '149.112.112.112/32',
+    '223.5.5.5/32',
+    '223.6.6.6/32',
+    '119.29.29.29/32',
+    '2001:4860:4860::8888/128',
+    '2001:4860:4860::8844/128',
+    '2606:4700:4700::1111/128',
+    '2606:4700:4700::1001/128',
+    '2620:fe::fe/128',
+    '2620:fe::9/128',
+  ];
 
   static bool _truthy(String? v) =>
       v != null && ['1', 'true', 'yes'].contains(v.trim().toLowerCase());
@@ -227,18 +294,85 @@ class SingBoxConfig {
     }
   }
 
+  /// 309: parameter aliases different panels/share links use for
+  /// the same thing. Normalized to the canonical key on the left
+  /// so nodeOutbound only ever reads one spelling.
+  static const _paramAliases = {
+    'allowInsecure': 'insecure',
+    'allow_insecure': 'insecure',
+    'fingerprint': 'fp',
+    'obfs_password': 'obfs-password',
+    'obfsMinPacketSize': 'obfs-min-packet-size',
+    'obfs_min_packet_size': 'obfs-min-packet-size',
+    'min_packet_size': 'obfs-min-packet-size',
+    'obfsMaxPacketSize': 'obfs-max-packet-size',
+    'obfs_max_packet_size': 'obfs-max-packet-size',
+    'max_packet_size': 'obfs-max-packet-size',
+    'pin-sha256': 'pinSHA256',
+    'pcs': 'pinSHA256',
+    'service_name': 'serviceName',
+    'packet_encoding': 'packetEncoding',
+    'hop_interval': 'hop-interval',
+    'mport': 'ports',
+  };
+
+  /// Parses a bandwidth parameter ("100", "100 Mbps", "100mbps")
+  /// into whole Mbps, or null when it carries no usable number.
+  /// 309: bandwidth is only ever what the node itself declares —
+  /// never a hard-coded guess (a wrong brutal-CC rate throttles
+  /// or floods the link; absent means BBR).
+  static int? _parseMbps(String raw) {
+    final m = RegExp(
+      r'^\s*(\d+(?:\.\d+)?)\s*(?:mbps|mbit/s|m)?\s*$',
+      caseSensitive: false,
+    ).firstMatch(raw);
+    if (m == null) return null;
+    final v = double.tryParse(m.group(1)!);
+    if (v == null || v <= 0 || v > 100000) return null;
+    return v.round();
+  }
+
+  /// Validates a certificate pin (base64 SHA-256 of the public
+  /// key, 32 bytes) and returns canonical standard base64.
+  static String? _normalizePin(String raw) {
+    final value = raw.trim();
+    if (!RegExp(r'^[A-Za-z0-9+/_-]+={0,2}$').hasMatch(value)) return null;
+    final unpadded = value
+        .replaceAll('-', '+')
+        .replaceAll('_', '/')
+        .replaceAll('=', '');
+    if (unpadded.length % 4 == 1) return null;
+    final padded = unpadded.padRight(((unpadded.length + 3) ~/ 4) * 4, '=');
+    try {
+      final bytes = base64Decode(padded);
+      if (bytes.length != 32) return null;
+      return base64Encode(bytes);
+    } on FormatException {
+      return null;
+    }
+  }
+
   /// Validates one delivered node against everything [nodeOutbound]
   /// would emit. Returns the node to use — protocol/host/params
   /// normalized (trimmed, lower-cased where sing-box is
   /// case-sensitive) so a merely untidy delivery still connects —
   /// or a short reason code when the node must be dropped. Reasons
   /// never contain the credential or other parameter values.
-  static ({PortalNode? node, String? reason}) _validateNode(
-    PortalNode n, {
-    Set<String> extraReservedTags = const {},
-  }) {
-    ({PortalNode? node, String? reason}) drop(String reason) =>
-        (node: null, reason: reason);
+  ///
+  /// 309: parameters are never silently ignored. Anything the
+  /// client cannot honor either drops the node (transport/security
+  /// it cannot speak — emitting a plain outbound would silently
+  /// never connect) or lands in [warnings] with the parameter
+  /// name, so the caller can log it. Supported-but-previously-
+  /// ignored parameters (gecko obfs, ws/grpc/httpupgrade/http/
+  /// quic transports, alpn, cert pin, port hopping, declared
+  /// bandwidth, security=none) are now really emitted.
+  static ({PortalNode? node, String? reason, List<String> warnings})
+  _validateNode(PortalNode n, {Set<String> extraReservedTags = const {}}) {
+    final warnings = <String>[];
+    ({PortalNode? node, String? reason, List<String> warnings}) drop(
+      String reason,
+    ) => (node: null, reason: reason, warnings: warnings);
 
     // Group selector tags are reserved too: a node named like a
     // group （人工智能…) would duplicate the selector's tag and
@@ -257,7 +391,13 @@ class SingBoxConfig {
     if (n.port < 1 || n.port > 65535) return drop('invalid port');
     if (n.credential.trim().isEmpty) return drop('empty credential');
 
-    final params = Map<String, String>.of(n.params);
+    // Canonicalize aliases first; an explicit canonical key wins
+    // over an alias carrying a different value.
+    final params = <String, String>{};
+    for (final e in n.params.entries) {
+      final key = _paramAliases[e.key] ?? e.key;
+      if (key == e.key || !params.containsKey(key)) params[key] = e.value;
+    }
     // SNI reaches tls.server_name on both protocols; a malformed one
     // is a broken node, not something to pass through.
     final sni = params['sni']?.trim() ?? '';
@@ -266,25 +406,188 @@ class SingBoxConfig {
       if (normalizedSni == null) return drop('invalid sni');
       params['sni'] = normalizedSni;
     }
+    // ALPN tokens reach tls.alpn on both protocols.
+    final alpn = params['alpn']?.trim() ?? '';
+    if (alpn.isNotEmpty) {
+      final tokens = alpn
+          .split(',')
+          .map((t) => t.trim().toLowerCase())
+          .where((t) => t.isNotEmpty)
+          .toList();
+      if (tokens.isEmpty ||
+          tokens.any((t) => !RegExp(r'^[a-z0-9][a-z0-9./_-]*$').hasMatch(t))) {
+        return drop('invalid alpn');
+      }
+      params['alpn'] = tokens.join(',');
+    }
+    // Certificate pin: honored, not ignored (309). A malformed pin
+    // is a broken node — ignoring it would silently weaken the
+    // verification the delivery asked for.
+    final pin = params['pinSHA256']?.trim() ?? '';
+    if (pin.isNotEmpty) {
+      final normalizedPin = _normalizePin(pin);
+      if (normalizedPin == null) return drop('invalid cert pin');
+      params['pinSHA256'] = normalizedPin;
+    }
 
     var credential = n.credential;
+    final known = <String>{'sni', 'insecure', 'alpn', 'pinSHA256'};
     if (protocol == 'hysteria2') {
+      known.addAll({
+        'obfs',
+        'obfs-password',
+        'obfs-min-packet-size',
+        'obfs-max-packet-size',
+        'security',
+        'ports',
+        'hop-interval',
+        'up',
+        'down',
+        'up_mbps',
+        'down_mbps',
+        'upmbps',
+        'downmbps',
+        'upMbps',
+        'downMbps',
+      });
+      final security = params['security']?.trim().toLowerCase() ?? '';
+      if (security.isNotEmpty && security != 'tls') {
+        return drop('unsupported security');
+      }
+      if (security.isNotEmpty) params['security'] = security;
       final obfs = params['obfs']?.trim().toLowerCase() ?? '';
       if (obfs.isNotEmpty) {
-        // salamander is the only obfs type sing-box knows; anything
-        // else makes it refuse the whole config. It is useless
-        // without its password, so that pairing is required too.
-        if (obfs != 'salamander') return drop('unknown obfs type');
+        // sing-box 1.14 knows salamander and gecko; anything else
+        // makes it refuse the whole config. 309: gecko used to be
+        // dropped here as "unknown" even though the core speaks
+        // it. Obfs is useless without its password, so that
+        // pairing is required too.
+        if (obfs != 'salamander' && obfs != 'gecko') {
+          return drop('unknown obfs type');
+        }
         if ((params['obfs-password'] ?? '').isEmpty) {
           return drop('obfs without password');
         }
         params['obfs'] = obfs;
+        // Gecko packet-size bounds (sing-box defaults 512/1200).
+        int? packetSize(String key) {
+          final raw = params[key]?.trim() ?? '';
+          if (raw.isEmpty) return null;
+          final v = int.tryParse(raw);
+          return (v != null && v > 0 && v <= 65535) ? v : -1;
+        }
+
+        final minSize = packetSize('obfs-min-packet-size');
+        final maxSize = packetSize('obfs-max-packet-size');
+        if (minSize == -1 || maxSize == -1) {
+          return drop('invalid obfs packet size');
+        }
+        if (obfs == 'gecko') {
+          if (minSize != null && maxSize != null && minSize > maxSize) {
+            return drop('invalid obfs packet size');
+          }
+          if (minSize != null) {
+            params['obfs-min-packet-size'] = '$minSize';
+          }
+          if (maxSize != null) {
+            params['obfs-max-packet-size'] = '$maxSize';
+          }
+        } else if (minSize != null || maxSize != null) {
+          warnings.add('obfs packet size ignored for salamander');
+          params.remove('obfs-min-packet-size');
+          params.remove('obfs-max-packet-size');
+        }
+      } else if ((params['obfs-password'] ?? '').isNotEmpty) {
+        warnings.add('obfs-password without obfs type ignored');
+      }
+      // Declared bandwidth only (309): up/down in Mbps from the
+      // node itself. Absent = no up_mbps/down_mbps at all (BBR),
+      // never a hard-coded rate. Unparseable = warning + BBR,
+      // because guessing a rate is worse than none.
+      for (final (keys, canonical) in [
+        (['up_mbps', 'upmbps', 'upMbps', 'up'], 'up_mbps'),
+        (['down_mbps', 'downmbps', 'downMbps', 'down'], 'down_mbps'),
+      ]) {
+        String? raw;
+        for (final k in keys) {
+          final v = params[k]?.trim() ?? '';
+          if (v.isNotEmpty) {
+            raw = v;
+            break;
+          }
+        }
+        for (final k in keys) {
+          if (k != canonical) params.remove(k);
+        }
+        if (raw == null) {
+          params.remove(canonical);
+          continue;
+        }
+        final mbps = _parseMbps(raw);
+        if (mbps == null) {
+          warnings.add('unparseable $canonical ignored');
+          params.remove(canonical);
+        } else {
+          params[canonical] = '$mbps';
+        }
+      }
+      // Port hopping ranges ("2080:3000" or comma-separated).
+      final ports = params['ports']?.trim() ?? '';
+      if (ports.isNotEmpty) {
+        final ranges = <String>[];
+        for (final part in ports.split(',')) {
+          final range = part.trim();
+          final m = RegExp(r'^(\d{1,5})(?::(\d{1,5}))?$').firstMatch(range);
+          if (m == null) return drop('invalid port hopping range');
+          final lo = int.parse(m.group(1)!);
+          final hi = m.group(2) == null ? lo : int.parse(m.group(2)!);
+          if (lo < 1 || hi > 65535 || lo > hi) {
+            return drop('invalid port hopping range');
+          }
+          // sing-box server_ports entries must be ranges,
+          // even a single port ("4000:4000"); a bare port
+          // fails core startup (caught by sing-box check).
+          ranges.add('$lo:$hi');
+        }
+        params['ports'] = ranges.join(',');
+      }
+      final hop = params['hop-interval']?.trim() ?? '';
+      if (hop.isNotEmpty) {
+        // Accept "30", "30s", "1m" style; normalize bare seconds.
+        final m = RegExp(r'^(\d+)(s|m|h)?$').firstMatch(hop);
+        if (m == null) return drop('invalid hop interval');
+        params['hop-interval'] = '${m.group(1)}${m.group(2) ?? 's'}';
+        if (ports.isEmpty) {
+          warnings.add('hop-interval without port hopping ignored');
+        }
       }
     } else {
+      known.addAll({
+        'flow',
+        'fp',
+        'pbk',
+        'sid',
+        'spx',
+        'security',
+        'type',
+        'encryption',
+        'headerType',
+        'host',
+        'path',
+        'serviceName',
+        'mode',
+        'packetEncoding',
+      });
       // sing-box parses the VLESS uuid strictly; a non-UUID value
       // fails the whole config, not just this node.
       credential = n.credential.trim();
       if (!_uuidRe.hasMatch(credential)) return drop('invalid uuid');
+      // VLESS encryption (ML-KEM etc.) is not spoken by sing-box;
+      // emitting a plain outbound would silently never connect.
+      final encryption = params['encryption']?.trim().toLowerCase() ?? '';
+      if (encryption.isNotEmpty && encryption != 'none') {
+        return drop('unsupported vless encryption');
+      }
       final flow = params['flow']?.trim() ?? '';
       if (flow.isNotEmpty && flow != 'xtls-rprx-vision') {
         return drop('unknown flow');
@@ -300,13 +603,21 @@ class SingBoxConfig {
           return drop('unknown utls fingerprint');
         }
       }
-      final pbk = params['pbk']?.trim() ?? '';
       final security = params['security']?.trim().toLowerCase() ?? '';
+      if (security.isNotEmpty &&
+          security != 'tls' &&
+          security != 'reality' &&
+          security != 'none') {
+        return drop('unsupported security');
+      }
+      if (security.isNotEmpty) params['security'] = security;
+      final pbk = params['pbk']?.trim() ?? '';
       if (pbk.isEmpty) {
         // Delivered as Reality but with no public key: emitting a
         // plain-TLS outbound would silently never connect.
         if (security == 'reality') return drop('reality without public key');
       } else {
+        if (security == 'none') return drop('inconsistent security');
         final normalizedPbk = _normalizeRealityPublicKey(pbk);
         if (normalizedPbk == null) {
           return drop('invalid reality public key');
@@ -320,6 +631,83 @@ class SingBoxConfig {
         }
         if (sid.isNotEmpty) params['sid'] = sid;
       }
+      // Reality spiderX only shapes camouflage crawling; sing-box
+      // has no equivalent. Say so instead of silently dropping it.
+      if ((params['spx']?.trim() ?? '').isNotEmpty) {
+        warnings.add('spx (reality spiderX) not supported, ignored');
+      }
+      // Transport (309): ws/grpc/httpupgrade/http/quic are really
+      // emitted; xhttp/splithttp/kcp/domainsocket cannot be spoken
+      // by sing-box, so the node drops with a reason instead of
+      // silently dialing plain TCP at a WS/gRPC server.
+      var type = params['type']?.trim().toLowerCase() ?? '';
+      if (type == 'raw') type = 'tcp';
+      final headerType = params['headerType']?.trim().toLowerCase() ?? '';
+      if (headerType.isNotEmpty && headerType != 'none') {
+        if (headerType == 'http' && (type.isEmpty || type == 'tcp')) {
+          type = 'http';
+        } else {
+          return drop('unsupported header type');
+        }
+      }
+      const transports = {'tcp', 'ws', 'grpc', 'httpupgrade', 'http', 'quic'};
+      if (type.isNotEmpty && !transports.contains(type)) {
+        return drop('unsupported transport');
+      }
+      if (type.isNotEmpty) params['type'] = type;
+      if (flow.isNotEmpty && type.isNotEmpty && type != 'tcp') {
+        return drop('vision flow needs tcp transport');
+      }
+      if (flow.isNotEmpty && security == 'none') {
+        return drop('vision flow needs tls/reality');
+      }
+      // Transport host/path/serviceName, validated so a malformed
+      // delivery drops alone instead of breaking the config.
+      final transportHost = params['host']?.trim() ?? '';
+      if (transportHost.isNotEmpty) {
+        final hosts = transportHost
+            .split(',')
+            .map((h) => h.trim())
+            .where((h) => h.isNotEmpty)
+            .toList();
+        if (hosts.isEmpty || hosts.any((h) => _normalizeHost(h) == null)) {
+          return drop('invalid transport host');
+        }
+        params['host'] = hosts.map((h) => _normalizeHost(h)!).join(',');
+      }
+      final path = params['path']?.trim() ?? '';
+      if (path.isNotEmpty) {
+        if (!path.startsWith('/') ||
+            path.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+          return drop('invalid transport path');
+        }
+        params['path'] = path;
+      }
+      final serviceName = params['serviceName']?.trim() ?? '';
+      if (serviceName.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+        return drop('invalid grpc service name');
+      }
+      final mode = params['mode']?.trim().toLowerCase() ?? '';
+      if (mode.isNotEmpty && mode != 'gun') {
+        warnings.add('grpc mode "$mode" not supported, using standard');
+      }
+      final packetEncoding =
+          params['packetEncoding']?.trim().toLowerCase() ?? '';
+      if (packetEncoding.isNotEmpty) {
+        if (packetEncoding != 'xudp' &&
+            packetEncoding != 'packetaddr' &&
+            packetEncoding != 'none') {
+          return drop('unknown packet encoding');
+        }
+        params['packetEncoding'] = packetEncoding;
+      }
+    }
+    // 309: anything left over is named in a warning, never
+    // silently ignored. Key names only — never values.
+    for (final key in params.keys) {
+      if (!known.contains(key) && (params[key]?.trim() ?? '').isNotEmpty) {
+        warnings.add('unsupported parameter "$key" ignored');
+      }
     }
 
     return (
@@ -332,6 +720,7 @@ class SingBoxConfig {
         params: params,
       ),
       reason: null,
+      warnings: warnings,
     );
   }
 
@@ -348,6 +737,40 @@ class SingBoxConfig {
     onNodeDropped?.call(name, reason);
   }
 
+  static void _logNodeWarning(
+    String name,
+    String warning,
+    void Function(String nodeName, String warning)? onNodeWarning,
+  ) {
+    final safeName = name.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ');
+    debugPrint('[02cloud] node "$safeName": $warning');
+    onNodeWarning?.call(name, warning);
+  }
+
+  /// The nodes from [nodes] that would actually reach the config
+  /// (valid + first of each name), without logging. 309: selection
+  /// UI/state must judge "can the user pick this node" by this
+  /// list, not the raw delivery — a dropped node used to stay
+  /// selectable, then selector restore failed against the core.
+  static List<PortalNode> usableNodes(
+    List<PortalNode> nodes, {
+    RoutingRules? routing,
+  }) {
+    final groups = (routing ?? RoutingRules.defaults()).groups;
+    final groupTags = {
+      for (final g in groups)
+        if (!g.isDefaultGroup) g.name,
+    };
+    final seen = <String>{};
+    final out = <PortalNode>[];
+    for (final delivered in nodes) {
+      final node = _validateNode(delivered, extraReservedTags: groupTags).node;
+      if (node == null || !seen.add(node.name)) continue;
+      out.add(node);
+    }
+    return out;
+  }
+
   /// [domainResolver] — DNS server tag used to resolve this node's
   /// hostname. build() alternates nodes between the two direct DoH
   /// servers so a single dead resolver cannot break every node.
@@ -356,29 +779,59 @@ class SingBoxConfig {
     String? domainResolver,
   }) {
     final p = n.params;
+    List<String>? alpn() {
+      final raw = p['alpn']?.trim() ?? '';
+      if (raw.isEmpty) return null;
+      return raw.split(',').map((t) => t.trim()).toList();
+    }
+
     if (n.protocol == 'hysteria2') {
       final tls = <String, dynamic>{
         'enabled': true,
         'server_name': (p['sni']?.isNotEmpty ?? false) ? p['sni'] : n.host,
         if (_needsInsecure(n)) 'insecure': true,
+        if (alpn() != null) 'alpn': alpn(),
+        if ((p['pinSHA256']?.isNotEmpty ?? false))
+          'certificate_public_key_sha256': [p['pinSHA256']],
       };
+      final ports = p['ports']?.trim() ?? '';
+      final hop = p['hop-interval']?.trim() ?? '';
       return {
         'type': 'hysteria2',
         'tag': n.name,
         'server': n.host,
         'server_port': n.port,
+        if (ports.isNotEmpty) 'server_ports': ports.split(','),
+        if (ports.isNotEmpty && hop.isNotEmpty) 'hop_interval': hop,
+        // 309: declared bandwidth only; absent = BBR, no guess.
+        if (p['up_mbps'] != null) 'up_mbps': int.parse(p['up_mbps']!),
+        if (p['down_mbps'] != null) 'down_mbps': int.parse(p['down_mbps']!),
         'password': n.credential,
         if ((p['obfs']?.isNotEmpty ?? false))
-          'obfs': {'type': p['obfs'], 'password': p['obfs-password'] ?? ''},
+          'obfs': {
+            'type': p['obfs'],
+            'password': p['obfs-password'] ?? '',
+            if (p['obfs'] == 'gecko' &&
+                (p['obfs-min-packet-size']?.isNotEmpty ?? false))
+              'min_packet_size': int.parse(p['obfs-min-packet-size']!),
+            if (p['obfs'] == 'gecko' &&
+                (p['obfs-max-packet-size']?.isNotEmpty ?? false))
+              'max_packet_size': int.parse(p['obfs-max-packet-size']!),
+          },
         'tls': tls,
         'domain_resolver': ?domainResolver,
       };
     }
-    // vless (+ Reality / TLS)
+    // vless (+ Reality / TLS / plain, + v2ray transport)
+    final security = p['security']?.trim().toLowerCase() ?? '';
+    final useTls = security != 'none';
     final tls = <String, dynamic>{
       'enabled': true,
       if ((p['sni']?.isNotEmpty ?? false)) 'server_name': p['sni'],
       if (_needsInsecure(n)) 'insecure': true,
+      if (alpn() != null) 'alpn': alpn(),
+      if ((p['pinSHA256']?.isNotEmpty ?? false))
+        'certificate_public_key_sha256': [p['pinSHA256']],
       'utls': {
         'enabled': true,
         'fingerprint': (p['fp']?.isNotEmpty ?? false) ? p['fp'] : 'chrome',
@@ -390,6 +843,58 @@ class SingBoxConfig {
           'short_id': p['sid'] ?? '',
         },
     };
+    // 309: real transport emission. ws path may carry xray-style
+    // ?ed=N early data; sing-box wants it as max_early_data with
+    // the Sec-WebSocket-Protocol header name for xray compat.
+    Map<String, dynamic>? transport() {
+      final type = p['type']?.trim().toLowerCase() ?? '';
+      if (type.isEmpty || type == 'tcp') return null;
+      final host = p['host']?.trim() ?? '';
+      var path = p['path']?.trim() ?? '';
+      switch (type) {
+        case 'ws':
+          int? earlyData;
+          final q = path.indexOf('?');
+          if (q >= 0) {
+            final query = Uri.splitQueryString(path.substring(q + 1));
+            earlyData = int.tryParse(query['ed'] ?? '');
+            path = path.substring(0, q);
+          }
+          return {
+            'type': 'ws',
+            if (path.isNotEmpty) 'path': path,
+            if (host.isNotEmpty) 'headers': {'Host': host.split(',').first},
+            if (earlyData != null && earlyData > 0) ...{
+              'max_early_data': earlyData,
+              'early_data_header_name': 'Sec-WebSocket-Protocol',
+            },
+          };
+        case 'grpc':
+          final serviceName = p['serviceName']?.trim() ?? '';
+          return {
+            'type': 'grpc',
+            if (serviceName.isNotEmpty) 'service_name': serviceName,
+          };
+        case 'httpupgrade':
+          return {
+            'type': 'httpupgrade',
+            if (host.isNotEmpty) 'host': host.split(',').first,
+            if (path.isNotEmpty) 'path': path,
+          };
+        case 'http':
+          return {
+            'type': 'http',
+            if (host.isNotEmpty) 'host': host.split(','),
+            if (path.isNotEmpty) 'path': path,
+          };
+        case 'quic':
+          return {'type': 'quic'};
+        default:
+          return null;
+      }
+    }
+
+    final packetEncoding = p['packetEncoding']?.trim().toLowerCase() ?? '';
     return {
       'type': 'vless',
       'tag': n.name,
@@ -397,8 +902,10 @@ class SingBoxConfig {
       'server_port': n.port,
       'uuid': n.credential,
       if ((p['flow']?.isNotEmpty ?? false)) 'flow': p['flow'],
-      'packet_encoding': 'xudp',
-      'tls': tls,
+      if (packetEncoding != 'none')
+        'packet_encoding': packetEncoding.isEmpty ? 'xudp' : packetEncoding,
+      if (useTls) 'tls': tls,
+      if (transport() != null) 'transport': transport(),
       'domain_resolver': ?domainResolver,
     };
   }
@@ -422,6 +929,9 @@ class SingBoxConfig {
   /// for every delivered node dropped as invalid (also logged via
   /// debugPrint); lets the caller surface "a node was unusable"
   /// without this pure generator knowing about UI.
+  /// [onNodeWarning] — 309: called for every parameter that was
+  /// present but could not be honored (also logged); parameters
+  /// are never silently ignored.
   static Map<String, dynamic> build({
     required List<PortalNode> nodes,
     required RouteMode mode,
@@ -437,6 +947,7 @@ class SingBoxConfig {
     RoutingRules? routing,
     Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
+    void Function(String nodeName, String warning)? onNodeWarning,
     ({String username, String password})? probeAuth,
   }) {
     final effectiveRouting = routing ?? RoutingRules.defaults();
@@ -455,6 +966,9 @@ class SingBoxConfig {
     final validNodes = <PortalNode>[];
     for (final delivered in nodes) {
       final checked = _validateNode(delivered, extraReservedTags: groupTags);
+      for (final warning in checked.warnings) {
+        _logNodeWarning(delivered.name, warning, onNodeWarning);
+      }
       final node = checked.node;
       if (node == null) {
         _logDroppedNode(delivered.name, checked.reason!, onNodeDropped);
@@ -506,14 +1020,30 @@ class SingBoxConfig {
     // Remote DNS detour: a selector that actually goes through a
     // node. When 默认分流 is direct but another group is proxied,
     // detouring remote DNS via 默认分流 would send it direct.
+    // 309: the manual proxy list counts too — with every group
+    // direct, manual-proxy DNS used to detour through the direct
+    // 默认分流 selector, leaking the query straight to Google DoH
+    // and returning real IPs for domains the user explicitly
+    // asked to proxy. Manual proxy traffic itself likewise goes
+    // via auto (fastest node) when 默认分流 is direct, instead of
+    // following 默认分流 into direct/fakeip-dial failure.
+    final manualProxyActive = mode == RouteMode.rule && proxyDomains.isNotEmpty;
+    final manualProxyOutbound = defaultDirect ? autoTag : selectorTag;
     var remoteDetour = selectorTag;
     if (defaultDirect) {
+      remoteDetour = autoTag;
       for (final group in groups) {
         if (!group.isDefaultGroup &&
             selectionFor(group) != StrategyGroup.directSelection) {
           remoteDetour = group.tag;
           break;
         }
+      }
+      if (remoteDetour == autoTag && !manualProxyActive) {
+        // Truly everything direct: remote DNS is unreachable via
+        // the catch-all direct trio; keep the detour on the
+        // selector so no background node traffic is created.
+        remoteDetour = selectorTag;
       }
     }
 
@@ -550,6 +1080,13 @@ class SingBoxConfig {
           ]);
         } else {
           groupDnsRules.addAll([
+            // 309: HTTPS/SVCB only rejected where proxied (see
+            // dnsRules); a direct group keeps QUIC discovery.
+            {
+              'domain_suffix': group.domains,
+              'query_type': ['HTTPS', 'SVCB'],
+              'action': 'reject',
+            },
             {
               'domain_suffix': group.domains,
               'query_type': ['A', 'AAAA'],
@@ -621,6 +1158,18 @@ class SingBoxConfig {
       // single unreachable resolver IP cannot break node resolution
       // and direct-domain DNS at the same time.
       {'type': 'https', 'tag': 'direct-dns-backup', 'server': '223.6.6.6'},
+      // 309: system local resolver for LAN/local hostnames only
+      // (see localDomainSuffixes rules below). On Android this is
+      // the platform LocalDnsTransport bound to the underlying
+      // network; on Windows the system resolver/hosts. The
+      // neighbor_domain entries let single-label and .lan/.home
+      // names be answered from the neighbor table (ARP/NDP)
+      // instead of the upstream.
+      {
+        'type': 'local',
+        'tag': 'local-dns',
+        'neighbor_domain': ['.', '.lan', '.home', '.home.arpa', '.internal'],
+      },
       if (mode != RouteMode.direct)
         {
           'type': 'fakeip',
@@ -638,13 +1187,19 @@ class SingBoxConfig {
         ? const <String, dynamic>{}
         : {'domain_suffix': directDomains};
     final dnsRules = <Map<String, dynamic>>[
-      // HTTPS/SVCB records only help browsers find QUIC/HTTP3
-      // endpoints we reject or cannot use well through the proxy;
-      // refusing them makes apps fall back to A/AAAA immediately
-      // instead of stalling on queries the node path drops.
+      // 309: local hostnames first, before any reject/fakeip/
+      // direct-DoH rule: localhost, *.local/*.lan/*.home/
+      // *.internal, reverse zones and single-label names belong
+      // to the LAN/system resolver. Hijacking them to AliDNS/
+      // Google leaks LAN names and breaks NAS/printer access.
       {
-        'query_type': ['HTTPS', 'SVCB'],
-        'action': 'reject',
+        'domain': ['localhost'],
+        'server': 'local-dns',
+      },
+      {'domain_suffix': localDomainSuffixes, 'server': 'local-dns'},
+      {
+        'domain_regex': [r'^[^.]+$'],
+        'server': 'local-dns',
       },
       // Own domain (+ server-delivered direct domains in rule mode):
       // real answers via direct DNS, never fakeip, so the route rule
@@ -663,13 +1218,19 @@ class SingBoxConfig {
         'action': 'respond',
       },
       {...directDnsMatcher, 'server': 'direct-dns-backup'},
-      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
+      if (manualProxyActive)
+        {
+          'domain_suffix': proxyDomains,
+          'query_type': ['HTTPS', 'SVCB'],
+          'action': 'reject',
+        },
+      if (manualProxyActive)
         {
           'domain_suffix': proxyDomains,
           'query_type': ['A', 'AAAA'],
           'server': 'fakeip',
         },
-      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
+      if (manualProxyActive)
         {'domain_suffix': proxyDomains, 'server': 'remote'},
       // Strategy-group DNS after the manual lists (manual choices
       // win) and before geosite-cn (a group pointing at a node must
@@ -712,11 +1273,18 @@ class SingBoxConfig {
           'action': 'respond',
         },
         {'server': 'direct-dns-backup'},
-      ] else if (mode != RouteMode.direct)
+      ] else if (mode != RouteMode.direct) ...[
+        // 309: HTTPS/SVCB reject scoped to the proxied catch-all;
+        // direct mode and direct groups/domains above keep them.
+        {
+          'query_type': ['HTTPS', 'SVCB'],
+          'action': 'reject',
+        },
         {
           'query_type': ['A', 'AAAA'],
           'server': 'fakeip',
         },
+      ],
     ];
 
     Map<String, dynamic> ruleSet(String tag) => {
@@ -738,6 +1306,49 @@ class SingBoxConfig {
       // (and plain UDP/TCP DNS to arbitrary resolvers): hijack it
       // into the DNS rules above instead of letting it leak direct.
       {'port': 53, 'action': 'hijack-dns'},
+      // 309: LAN discovery stays on the LAN: mDNS/LLMNR and
+      // multicast/broadcast destinations route direct, never into
+      // a node (they cannot work through one and would leak LAN
+      // service names).
+      {
+        'port': [5353, 5355],
+        'outbound': 'direct',
+      },
+      {
+        'ip_cidr': ['224.0.0.0/4', 'ff00::/8', '255.255.255.255/32'],
+        'outbound': 'direct',
+      },
+      // 309: local hostnames route direct (matching the local-dns
+      // rules above), before private/manual/group classification.
+      {
+        'domain': ['localhost'],
+        'outbound': 'direct',
+      },
+      {'domain_suffix': localDomainSuffixes, 'outbound': 'direct'},
+      {
+        'domain_regex': [r'^[^.]+$'],
+        'outbound': 'direct',
+      },
+      // 309: app-private DNS (DoT 853, known DoH domains/IPs)
+      // bypasses the hijacked DNS: real IPs come back with no
+      // domain to classify, and under a direct default the
+      // queries leak straight out. Reject in rule/global modes
+      // so apps fall back to system DNS; direct mode is the
+      // user's explicit everything-direct choice, left alone.
+      if (mode != RouteMode.direct) ...[
+        {'port': 853, 'action': 'reject', 'no_drop': true},
+        {
+          'domain_suffix': dohDomainSuffixes,
+          'action': 'reject',
+          'no_drop': true,
+        },
+        {
+          'ip_cidr': dohResolverCidrs,
+          'port': [443, 853],
+          'action': 'reject',
+          'no_drop': true,
+        },
+      ],
       if (mode != RouteMode.direct) ...[
         // QUIC to a fakeip destination would go through the proxy;
         // reject it before the fakeip rule so browsers/Play fall
@@ -751,12 +1362,28 @@ class SingBoxConfig {
           'action': 'reject',
           'no_drop': true,
         },
-        {'ip_cidr': fakeIpCidrs, 'outbound': selectorTag},
+        // 309: with 默认分流 direct, a fakeip destination belongs
+        // to a proxied group/manual list (or is stale from a
+        // previous session): it must go to a node that can map it
+        // back to a domain, never dialed direct.
+        {'ip_cidr': fakeIpCidrs, 'outbound': manualProxyOutbound},
       ],
       {'ip_is_private': true, 'outbound': 'direct'},
       {'domain_suffix': directDomains, 'outbound': 'direct'},
-      if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
-        {'domain_suffix': proxyDomains, 'outbound': selectorTag},
+      // 309: manual proxy QUIC rejected like proxied-group QUIC
+      // (it used to slip through this rule into the node, or
+      // direct under a direct 默认分流）, and the manual list
+      // itself goes via auto when 默认分流 is direct.
+      if (manualProxyActive)
+        {
+          'domain_suffix': proxyDomains,
+          'network': 'udp',
+          'port': 443,
+          'action': 'reject',
+          'no_drop': true,
+        },
+      if (manualProxyActive)
+        {'domain_suffix': proxyDomains, 'outbound': manualProxyOutbound},
       // Strategy-group classification after the manual lists and
       // before CN direct: a group the user pointed at a node must
       // win over geoip/geosite-cn, and a group pointing at 直连
@@ -779,6 +1406,39 @@ class SingBoxConfig {
     // "auto". 默认分流 keeps the historical 'proxy' tag and stays
     // first (health/latency code reads it); the other groups
     // follow the urltest in delivered order.
+    // 309: selector-cache consistency. The core's cache file
+    // restores the last Clash-API selection over the config
+    // default at startup, while DNS/QUIC rules in this config are
+    // computed from the app's saved selections — a selection
+    // changed while disconnected (or a dropped node falling back
+    // to a group default) used to run with mismatched rules until
+    // the app re-applied selections, and forever if that failed.
+    // Keying the cache store by mode + effective selections means
+    // a changed selection starts from a fresh store where the
+    // config default (the saved selection) wins from the first
+    // packet; unchanged selections keep the same store, so
+    // store_fakeip mappings survive ordinary reconnects and rule
+    // hot-reloads. FNV-1a over the selection string; not a secret.
+    final cacheKeySource = [
+      mode.name,
+      for (final group in groups) '${group.name}=${selectionFor(group)}',
+    ].join('|');
+    var cacheHash = 0x811c9dc5;
+    for (final unit in cacheKeySource.codeUnits) {
+      cacheHash ^= unit;
+      cacheHash = (cacheHash * 0x01000193) & 0xffffffff;
+    }
+    final cacheId = 'sel-${cacheHash.toRadixString(16).padLeft(8, '0')}';
+
+    // 309: direct mode must not background-test nodes. The urltest
+    // group tests once at PostStart and on interface updates even
+    // if never dialed, so in direct mode auto points at direct
+    // (testing direct once, then a 24h interval) instead of the
+    // nodes. The disconnected latency probe is exempt: there the
+    // user explicitly asked to test nodes.
+    final directModeNoNodeTest =
+        mode == RouteMode.direct && inbound != InboundKind.latencyProbe;
+
     Map<String, dynamic> groupSelector(StrategyGroup group) => {
       'type': 'selector',
       'tag': group.tag,
@@ -796,6 +1456,11 @@ class SingBoxConfig {
         'rules': dnsRules,
         'final': mode == RouteMode.direct ? 'direct-dns' : 'remote',
         'strategy': ipv6 ? 'prefer_ipv4' : 'ipv4_only',
+        // 309: remember IP -> domain from hijacked DNS answers so
+        // connections to real IPs (direct/CN/group-direct answers,
+        // no SNI, UDP) still match domain classification instead
+        // of falling through to the final selector.
+        'reverse_mapping': inbound != InboundKind.latencyProbe,
       },
       'inbounds': [
         if (inbound == InboundKind.windowsProxy ||
@@ -847,10 +1512,17 @@ class SingBoxConfig {
         {
           'type': 'urltest',
           'tag': autoTag,
-          'outbounds': names,
+          'outbounds': directModeNoNodeTest ? ['direct'] : names,
           'url': 'https://www.gstatic.com/generate_204',
-          'interval': '10m',
-          'tolerance': 120,
+          // 309: 10m made auto-switching react up to ten minutes
+          // late to a degraded node. 3m (sing-box default) with
+          // 50ms tolerance reacts in minutes without flapping
+          // between near-equal nodes; switching still does not
+          // interrupt existing connections, so downloads survive
+          // a switch. Direct mode: effectively never (see above).
+          'interval': directModeNoNodeTest ? '24h' : '3m',
+          'idle_timeout': directModeNoNodeTest ? '24h' : '30m',
+          'tolerance': 50,
           // 307: switching must not kill in-flight downloads.
           'interrupt_exist_connections': false,
         },
@@ -890,6 +1562,7 @@ class SingBoxConfig {
         // fake IP that goes nowhere.
         'cache_file': {
           'enabled': inbound != InboundKind.latencyProbe,
+          'cache_id': cacheId,
           'store_fakeip': true,
         },
       },
@@ -911,6 +1584,7 @@ class SingBoxConfig {
     RoutingRules? routing,
     Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
+    void Function(String nodeName, String warning)? onNodeWarning,
     ({String username, String password})? probeAuth,
   }) => jsonEncode(
     build(
@@ -928,6 +1602,7 @@ class SingBoxConfig {
       routing: routing,
       groupSelections: groupSelections,
       onNodeDropped: onNodeDropped,
+      onNodeWarning: onNodeWarning,
       probeAuth: probeAuth,
     ),
   );

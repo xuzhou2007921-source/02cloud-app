@@ -181,9 +181,22 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// group, 'direct' = no node, otherwise a node name. Persisted
   /// both inside [groupSelections] and under the legacy
   /// selected_node key (see Storage.groupSelections).
-  String get selectedNode =>
-      groupSelections[StrategyGroup.defaultGroupName] ??
-      StrategyGroup.autoSelection;
+  String get selectedNode {
+    final chosen =
+        groupSelections[StrategyGroup.defaultGroupName] ??
+        StrategyGroup.autoSelection;
+    // 309: a saved choice naming a dropped/missing node reads as
+    // the group default everywhere (UI, health, labels), matching
+    // the selector default the config actually carries.
+    if (chosen != StrategyGroup.autoSelection &&
+        chosen != StrategyGroup.directSelection &&
+        nodes.isNotEmpty &&
+        !usableNodeNames.contains(chosen)) {
+      return routingRules.defaultGroup.defaultSelection;
+    }
+    return chosen;
+  }
+
   set selectedNode(String name) =>
       groupSelections[StrategyGroup.defaultGroupName] = name;
 
@@ -404,7 +417,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (selectedNode == StrategyGroup.directSelection) return '直连';
     if (selectedNode == 'auto') {
       final now = autoNow;
-      if (now != null && now.isNotEmpty && nodes.any((n) => n.name == now)) {
+      if (now != null && now.isNotEmpty && usableNodeNames.contains(now)) {
         return '自动 · $now';
       }
       return '自动选择';
@@ -424,6 +437,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// in classification order. The UI renders this list as-is.
   List<StrategyGroup> get strategyGroups => routingRules.groups;
 
+  /// 309: names of nodes that would actually reach the core
+  /// config. A delivered node dropped by validation (bad params,
+  /// unsupported transport, reserved/duplicate name) is not
+  /// usable: it must not stay selectable or be restored into a
+  /// selector, or selector state and DNS/QUIC rules disagree
+  /// with what the UI shows.
+  Set<String> get usableNodeNames => {
+    for (final n in SingBoxConfig.usableNodes(nodes, routing: routingRules))
+      n.name,
+  };
+
+  bool isNodeUsable(String name) =>
+      nodes.isEmpty || usableNodeNames.contains(name);
+
   /// The choice [group] runs with: the saved choice when it still
   /// names a real member, otherwise the group's own default. A
   /// saved node name is kept while the node list is still empty
@@ -436,7 +463,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (chosen != null &&
         chosen.isNotEmpty &&
-        (nodes.isEmpty || nodes.any((n) => n.name == chosen))) {
+        (nodes.isEmpty || usableNodeNames.contains(chosen))) {
       return chosen;
     }
     return group.defaultSelection;
@@ -451,7 +478,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       StrategyGroup.autoSelection =>
         autoNow != null &&
                 autoNow!.isNotEmpty &&
-                nodes.any((n) => n.name == autoNow)
+                usableNodeNames.contains(autoNow)
             ? '自动测速 · $autoNow'
             : '自动测速',
       StrategyGroup.directSelection => '直连',
@@ -1016,11 +1043,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       // back to that group's default instead of pointing at a
       // missing outbound.
       var selectionsPruned = false;
+      final usable = usableNodeNames;
       for (final entry in groupSelections.entries.toList()) {
         final choice = entry.value;
+        // 309: a choice naming a dropped (unusable) node prunes
+        // the same as a missing one, so saved selection, selector
+        // default and DNS/QUIC rules all fall back together.
         if (choice != StrategyGroup.autoSelection &&
             choice != StrategyGroup.directSelection &&
-            !nodes.any((n) => n.name == choice)) {
+            !usable.contains(choice)) {
           groupSelections.remove(entry.key);
           selectionsPruned = true;
         }
@@ -1262,6 +1293,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         groupSelections: groupSelections,
         onNodeDropped: (name, reason) {
           if (!droppedNodes.contains(name)) droppedNodes.add(name);
+        },
+        // 309: unsupported parameters are logged by name, never
+        // silently ignored (trace lands in the log export).
+        onNodeWarning: (name, warning) {
+          _trace('node "$name": $warning');
         },
       ),
       clashSecret: _clashSecret!,
@@ -1550,6 +1586,43 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           healthMessage = '正在检查节点能不能用…';
           _armConnectWatchdog();
           notifyListeners();
+          // 309: selector/rule consistency on takeover. The
+          // running core's selectors (restored from its cache
+          // file) and its DNS/QUIC rules were computed together
+          // at its start; if the saved selections have since
+          // changed, applying them live would desync selector
+          // from rules. Reconnect cleanly instead so config,
+          // selector and rules are recomputed as one.
+          try {
+            final p = await api.proxies();
+            selectorNow = p.current;
+            autoNow = p.autoNow;
+            groupNow = {
+              for (final g in routingRules.groups)
+                if (p.groupNow[g.tag] != null) g.name: p.groupNow[g.tag]!,
+            };
+            final mismatched = routingRules.groups.any((g) {
+              final actual = groupNow[g.name];
+              return actual != null && actual != selectionForGroup(g);
+            });
+            if (mismatched &&
+                token != null &&
+                nodes.isNotEmpty &&
+                nodesVerified &&
+                !_opBusy) {
+              _trace('takeover selector mismatch, reconnecting');
+              _acquireOp('op');
+              try {
+                _autoHealAttempted = true;
+                await _reconnectInternal(reason: '恢复策略组选择', healInline: false);
+              } finally {
+                _releaseOp();
+              }
+              return;
+            }
+          } catch (_) {
+            // Proxy state unreadable: health probe below judges.
+          }
           await _probeHealth();
           return;
         }
@@ -1751,6 +1824,21 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     }
 
+    // 309: direct mode background checks never test nodes —
+    // traffic bypasses them by design, and probing every minute
+    // burned node traffic/battery and could judge 连接异常 for a
+    // connection that is working direct. Core answering is
+    // enough; a manual 重新测速 still tests nodes explicitly.
+    if (routeMode == RouteMode.direct) {
+      health = HealthState.healthy;
+      healthMessage = null;
+      lastProbeOkAt = DateTime.now();
+      _autoHealAttempted = false;
+      _healthyGen = gen;
+      _trace('health healthy (direct mode, nodes not tested)');
+      notifyListeners();
+      return true;
+    }
     var ok = await refreshLatency();
     if (!connected || stale()) return false;
     if (!_selectionOk(ok)) {
@@ -1952,6 +2040,13 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         selection != StrategyGroup.directSelection &&
         !nodes.any((n) => n.name == selection)) {
       throw CoreException('这个节点不存在了，请刷新后再试');
+    }
+    // 309: a dropped node cannot be selected — it is not in the
+    // core config, so the selector switch would fail or desync.
+    if (selection != StrategyGroup.autoSelection &&
+        selection != StrategyGroup.directSelection &&
+        !usableNodeNames.contains(selection)) {
+      throw CoreException('这个节点设置有问题，暂时不能用，请换个节点');
     }
     if (selection == selectionForGroup(group) &&
         groupSelections.containsKey(groupName)) {
@@ -2268,7 +2363,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _emitNotice('测速没启动起来，请连接后再测');
         return false;
       }
-      final result = await api.testLatency();
+      final result = await api.testLatency(
+        nodeNames: [
+          for (final n in SingBoxConfig.usableNodes(
+            probeNodes,
+            routing: routingRules,
+          ))
+            n.name,
+        ],
+      );
       // 308: never write results back into a different account's
       // session (logout / account switch during the probe).
       if (sessionStale()) {
@@ -2335,7 +2438,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     };
     notifyListeners();
     try {
-      final result = await clash.testLatency();
+      final result = await clash.testLatency(
+        nodeNames: usableNodeNames.toList(),
+        // Direct mode: auto points at direct (background checks
+        // never test nodes); this explicit test goes per-node.
+        groupIsNodes: routeMode != RouteMode.direct,
+      );
       final now = DateTime.now();
       _lastLatencyProbeAt = now;
       _lastLatencyProbeDetail =

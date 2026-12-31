@@ -24,11 +24,11 @@ void main() {
       clashSecret: 's',
     );
     final outbounds = cfg['outbounds'] as List;
-    final urltest = outbounds.firstWhere(
-      (o) => (o as Map)['type'] == 'urltest',
-    ) as Map;
-    expect(urltest['interval'], '10m');
-    expect(urltest['tolerance'], 120);
+    final urltest =
+        outbounds.firstWhere((o) => (o as Map)['type'] == 'urltest') as Map;
+    // 309: 3m/50ms — 10m reacted too slowly to a degraded node.
+    expect(urltest['interval'], '3m');
+    expect(urltest['tolerance'], 50);
     expect(urltest['interrupt_exist_connections'], false);
     expect((cfg['log'] as Map)['level'], 'warn');
   });

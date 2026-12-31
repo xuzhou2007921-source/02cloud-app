@@ -304,7 +304,8 @@ void main() {
       expect(fakeIpIdx, greaterThanOrEqualTo(0), reason: '$mode');
       expect(fakeIpIdx, lessThan(privateIdx), reason: '$mode');
     }
-    // Direct mode has no fakeip server and no fakeip route rule.
+    // Direct mode has no fakeip server and no fakeip route rule
+    // (309: LAN multicast ip_cidr rules still exist there).
     final direct = SingBoxConfig.build(
       nodes: nodes,
       mode: RouteMode.direct,
@@ -312,7 +313,12 @@ void main() {
     );
     final directRules = ((direct['route'] as Map)['rules'] as List)
         .cast<Map<String, dynamic>>();
-    expect(directRules.any((r) => r.containsKey('ip_cidr')), isFalse);
+    expect(
+      directRules.any(
+        (r) => (r['ip_cidr'] as List?)?.contains('198.18.0.0/15') == true,
+      ),
+      isFalse,
+    );
   });
 
   test('cache_file stores fakeip, selector/urltest interrupt connections', () {
@@ -329,7 +335,8 @@ void main() {
     expect(outbounds[1]['interrupt_exist_connections'], isFalse); // 307
   });
 
-  test('HTTPS/SVCB DNS rejected, port 53 hijack fallback present', () {
+  test('HTTPS/SVCB DNS rejected for proxied catch-all (309 scoped), '
+      'port 53 hijack fallback present', () {
     final c = SingBoxConfig.build(
       nodes: nodes,
       mode: RouteMode.rule,
@@ -337,8 +344,20 @@ void main() {
     );
     final dnsRules = ((c['dns'] as Map)['rules'] as List)
         .cast<Map<String, dynamic>>();
-    expect(dnsRules.first['action'], 'reject');
-    expect(dnsRules.first['query_type'], ['HTTPS', 'SVCB']);
+    // 309: local names resolve first; the HTTPS/SVCB reject is
+    // scoped to proxied names (here the catch-all), not global.
+    expect(dnsRules.first['server'], 'local-dns');
+    final httpsReject = dnsRules.where(
+      (r) =>
+          r['action'] == 'reject' &&
+          (r['query_type'] as List?)?.contains('HTTPS') == true,
+    );
+    expect(httpsReject, isNotEmpty);
+    expect(
+      httpsReject.any((r) => !r.containsKey('domain_suffix')),
+      isTrue,
+      reason: 'proxied catch-all HTTPS reject present',
+    );
     final routeRules = ((c['route'] as Map)['rules'] as List)
         .cast<Map<String, dynamic>>();
     expect(

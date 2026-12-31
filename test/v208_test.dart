@@ -295,13 +295,15 @@ void main() {
       () async {
         final clash = FakeClash()
           ..latencyQueue = [
-            {'新加坡—01': null, '新加坡—02': null},
+            // 309: one group call per testLatency (fallback is
+            // per-node, faked as 404/timeout here), so the queue
+            // is first round all-timeout, confirm round OK.
             {'新加坡—01': null, '新加坡—02': null},
             {'新加坡—01': 40, '新加坡—02': 60},
           ];
         final m = await makeState(core: FakeCore(), clash: clash);
         await m.state.connect();
-        // First round all-timeout (both targets), confirm round OK:
+        // First round all-timeout (group + fallback), confirm OK:
         // must end healthy, not 连接异常.
         expect(m.state.health, HealthState.healthy);
       },

@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+308`. Same-version
+/// Build number, matching pubspec's `+309`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 308;
+const appBuild = 309;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -2855,8 +2855,8 @@ class _NodesTab extends StatelessWidget {
                       try {
                         if (v) {
                           await s.selectNode('auto');
-                        } else if (s.nodes.isNotEmpty) {
-                          await s.selectNode(s.nodes.first.name);
+                        } else if (s.usableNodeNames.isNotEmpty) {
+                          await s.selectNode(s.usableNodeNames.first);
                         }
                       } catch (e) {
                         if (context.mounted) _snack(context, e.toString());
@@ -2993,7 +2993,10 @@ class _NodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = state;
-    final selected = s.selectedNode == node.name;
+    // 309: a dropped node is shown as unusable and cannot be
+    // selected (it is not in the core config).
+    final usable = s.isNodeUsable(node.name);
+    final selected = usable && s.selectedNode == node.name;
     final info = s.latencyInfo[node.name];
     final ms = info?.status == LatencyStatus.ok ? info?.ms : null;
     // Gray = not tested (or not connected), amber = testing,
@@ -3023,13 +3026,15 @@ class _NodeCard extends StatelessWidget {
       color: selected
           ? _accent.withValues(alpha: _isDark(context) ? .14 : .055)
           : null,
-      onTap: () async {
-        try {
-          await s.selectNode(node.name);
-        } catch (e) {
-          if (context.mounted) _snack(context, e.toString());
-        }
-      },
+      onTap: usable
+          ? () async {
+              try {
+                await s.selectNode(node.name);
+              } catch (e) {
+                if (context.mounted) _snack(context, e.toString());
+              }
+            }
+          : () => _snack(context, '这个节点设置有问题，暂时不能用，请换个节点'),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Row(
         children: [
@@ -3053,7 +3058,7 @@ class _NodeCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Singapore · ${node.protocolLabel}',
+                  usable ? 'Singapore · ${node.protocolLabel}' : '设置有问题，已跳过',
                   style: TextStyle(color: _muted(context), fontSize: 12.5),
                 ),
               ],
@@ -3064,7 +3069,9 @@ class _NodeCard extends StatelessWidget {
           SizedBox(
             width: 68,
             child: Text(
-              !s.connected
+              !usable
+                  ? '不可用'
+                  : !s.connected
                   ? '未测速'
                   : latencyLabel(info, testing: s.testingLatency),
               textAlign: TextAlign.right,
@@ -3160,7 +3167,9 @@ class _StrategyGroupsPage extends StatelessWidget {
     final current = s.selectionForGroup(group);
     final options = <(String, String, IconData)>[
       (StrategyGroup.autoSelection, '自动测速', Icons.autorenew),
-      for (final node in s.nodes) (node.name, node.name, Icons.language),
+      // 309: dropped nodes are not offered as a choice.
+      for (final node in s.nodes)
+        if (s.isNodeUsable(node.name)) (node.name, node.name, Icons.language),
       (StrategyGroup.directSelection, '直连', Icons.arrow_forward),
     ];
     final picked = await showModalBottomSheet<String>(

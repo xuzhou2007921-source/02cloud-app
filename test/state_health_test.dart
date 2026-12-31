@@ -203,12 +203,22 @@ class FakeClash {
           return http.Response('', 204);
         }
         if (path == '/group/auto/delay') {
+          // 309: core ignores url here; always the primary target.
+          return json({for (final e in latency.entries) e.key: e.value ?? 0});
+        }
+        if (path.startsWith('/proxies/') &&
+            path.endsWith('/delay') &&
+            req.method == 'GET') {
+          // 309: per-node delay really honors the fallback target.
+          final name = req.url.pathSegments[1];
           final target = req.url.queryParameters['url'] ?? '';
           final map =
               target.contains('cloudflare') && latencySecondTarget != null
               ? latencySecondTarget!
               : latency;
-          return json({for (final e in map.entries) e.key: e.value ?? 0});
+          final ms = map[name];
+          if (ms == null) return http.Response('', 504);
+          return json({'delay': ms});
         }
         if (path == '/connections') {
           if (trafficStatus != 200) return http.Response('', trafficStatus);
@@ -365,7 +375,9 @@ void main() {
       final clash = FakeClash()
         ..latency = {'新加坡—01': null, '新加坡—02': null}
         ..latencySecondTarget = {'新加坡—01': 66, '新加坡—02': null};
-      final r = await clash.make('s', 19090).testLatency();
+      final r = await clash
+          .make('s', 19090)
+          .testLatency(nodeNames: ['新加坡—01', '新加坡—02']);
       expect(r['新加坡—01'], 66);
     });
 

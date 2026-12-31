@@ -685,9 +685,10 @@ class ClashApi {
     return List.generate(24, (_) => r.nextInt(16).toRadixString(16)).join();
   }
 
-  /// Latency probe targets, tried in order. The second is only used
-  /// when the first yields no usable result at all, so one blocked
-  /// probe host cannot make every node look dead (P1-12).
+  /// Latency probe targets. The first is the urltest group's
+  /// configured target; the second is the real per-node fallback
+  /// for nodes that time out on the first (309, see [testLatency]),
+  /// so one blocked probe host cannot make a node look dead.
   static const latencyTargets = [
     'https://www.gstatic.com/generate_204',
     'https://cp.cloudflare.com/generate_204',
@@ -800,16 +801,23 @@ class ClashApi {
     }
   }
 
-  Future<Map<String, int?>> _testLatencyOnce(
-    String target,
-    int timeoutMs,
-  ) async {
+  /// Group delay via the urltest group. 309: sing-box's
+  /// /group/auto/delay handler ignores the `url` query parameter
+  /// for a urltest group (it always tests the configured urltest
+  /// URL), so the old "second target" retry through this endpoint
+  /// was fake — it re-tested the same target. No url is sent here
+  /// anymore; the fallback target is really tested per node via
+  /// [_testNodeLatency], whose endpoint does honor `url`.
+  /// Note the core also returns an empty map immediately when a
+  /// urltest check is already in flight (checking flag) — callers
+  /// must not read that as "every node timed out"; [testLatency]
+  /// fills missing nodes with real per-node tests.
+  Future<Map<String, int?>> _testGroupLatency(int timeoutMs) async {
     final r = await _client
         .get(
           _uri(
             '/group/${Uri.encodeComponent(SingBoxConfig.autoTag)}/delay'
-            '?url=${Uri.encodeComponent(target)}'
-            '&timeout=$timeoutMs',
+            '?timeout=$timeoutMs',
           ),
           headers: _headers,
         )
@@ -827,9 +835,43 @@ class ClashApi {
     });
   }
 
-  /// Trigger urltest for the auto group; returns name -> delay ms
-  /// (null = that node timed out). Falls back to the second probe
-  /// target when the first errors or every node times out.
+  /// One node's delay against [target] via /proxies/{name}/delay,
+  /// which the core really tests against the given URL (https
+  /// only) and which does not collide with the urltest group's
+  /// in-flight check. Returns the delay (null = timed out /
+  /// error response) and whether the Clash API itself was
+  /// unreachable, so an interface failure is not dressed up as
+  /// every node timing out.
+  Future<({int? ms, bool interfaceError})> _testNodeLatency(
+    String name,
+    String target,
+    int timeoutMs,
+  ) async {
+    try {
+      final r = await _client
+          .get(
+            _uri(
+              '/proxies/${Uri.encodeComponent(name)}/delay'
+              '?url=${Uri.encodeComponent(target)}'
+              '&timeout=$timeoutMs',
+            ),
+            headers: _headers,
+          )
+          .timeout(Duration(milliseconds: timeoutMs + 2500));
+      if (r.statusCode != 200) return (ms: null, interfaceError: false);
+      final decoded = jsonDecode(utf8.decode(r.bodyBytes));
+      if (decoded is! Map) return (ms: null, interfaceError: false);
+      final d = switch (decoded['delay']) {
+        num n => n.toInt(),
+        String v => int.tryParse(v.trim()),
+        _ => null,
+      };
+      return (ms: (d == null || d <= 0) ? null : d, interfaceError: false);
+    } catch (_) {
+      return (ms: null, interfaceError: true);
+    }
+  }
+
   /// Which probe target produced the last [testLatency] result and
   /// the raw per-node outcome, for the log export header. Host only,
   /// no secrets (v2.0.8: a 连接异常 log must show what was probed).
@@ -840,39 +882,99 @@ class ClashApi {
       .map((e) => '${e.key}=${e.value == null ? 'timeout' : '${e.value}ms'}')
       .join(', ');
 
-  Future<Map<String, int?>> testLatency({int timeoutMs = 5000}) async {
-    Object? firstError;
-    Map<String, int?>? first;
-    try {
-      first = await _testLatencyOnce(latencyTargets.first, timeoutMs);
-      if (first.values.any((v) => v != null)) {
-        lastLatencyTarget = latencyTargets.first;
-        lastLatencyRaw = _rawLatency(first);
-        return first;
+  /// Test every node in [nodeNames]; returns name -> delay ms
+  /// (null = that node timed out on both targets).
+  ///
+  /// 309: the fallback target is real now. The group test runs
+  /// the urltest group's configured target (gstatic); every node
+  /// that timed out there — or is missing from the group result
+  /// because a urltest check was already in flight — is re-tested
+  /// individually against the fallback target (cloudflare) via
+  /// the per-proxy delay endpoint, in parallel, and merged. One
+  /// blocked probe host can no longer make a working node look
+  /// dead, and a group-check collision no longer reads as all
+  /// nodes timing out.
+  ///
+  /// [groupIsNodes] is false in direct mode, where the auto group
+  /// deliberately points at direct so background checks never
+  /// test nodes; an explicit manual test then goes per-node
+  /// against the primary target, with the fallback for timeouts.
+  Future<Map<String, int?>> testLatency({
+    List<String> nodeNames = const [],
+    bool groupIsNodes = true,
+    int timeoutMs = 5000,
+  }) async {
+    final timeout = timeoutMs.clamp(1000, 30000);
+    final result = <String, int?>{};
+    Object? groupError;
+    var usedFallback = false;
+    var usedPrimaryPerNode = false;
+
+    Future<void> fillPerNode(List<String> names, String target) async {
+      if (names.isEmpty) return;
+      final outcomes = await Future.wait([
+        for (final name in names) _testNodeLatency(name, target, timeout),
+      ]);
+      var interfaceErrors = 0;
+      for (var i = 0; i < names.length; i++) {
+        if (outcomes[i].interfaceError) interfaceErrors++;
+        final ms = outcomes[i].ms;
+        if (ms != null) result[names[i]] = ms;
+        result.putIfAbsent(names[i], () => null);
       }
-    } catch (e) {
-      firstError = e;
+      // Every per-node request failed at the interface level and
+      // nothing else produced a result: that is an interface
+      // failure, not node timeouts.
+      if (interfaceErrors == names.length &&
+          result.values.every((v) => v == null)) {
+        throw groupError ?? CoreException('延迟测试失败');
+      }
     }
-    try {
-      final second = await _testLatencyOnce(latencyTargets[1], timeoutMs);
-      if (second.values.any((v) => v != null) || first == null) {
-        lastLatencyTarget = latencyTargets[1];
-        lastLatencyRaw = _rawLatency(second);
-        return second;
+
+    if (groupIsNodes) {
+      try {
+        final group = await _testGroupLatency(timeout);
+        if (nodeNames.isEmpty) {
+          result.addAll(group);
+        } else {
+          for (final name in nodeNames) {
+            result[name] = group[name];
+          }
+        }
+      } catch (e) {
+        groupError = e;
+        for (final name in nodeNames) {
+          result[name] = null;
+        }
       }
-      lastLatencyTarget = latencyTargets.first;
-      lastLatencyRaw = _rawLatency(first);
-      return first;
-    } catch (_) {
-      if (first != null) {
-        lastLatencyTarget = latencyTargets.first;
-        lastLatencyRaw = _rawLatency(first);
-        return first;
+      final missing = [
+        for (final name in nodeNames)
+          if (result[name] == null) name,
+      ];
+      if (missing.isNotEmpty) {
+        usedFallback = true;
+        await fillPerNode(missing, latencyTargets[1]);
       }
-      lastLatencyTarget = latencyTargets.first;
-      lastLatencyRaw = 'interface error';
-      throw firstError ?? CoreException('延迟测试失败');
+      if (result.isEmpty && groupError != null) throw groupError;
+    } else {
+      usedPrimaryPerNode = true;
+      await fillPerNode(nodeNames, latencyTargets.first);
+      final missing = [
+        for (final name in nodeNames)
+          if (result[name] == null) name,
+      ];
+      if (missing.isNotEmpty) {
+        usedFallback = true;
+        await fillPerNode(missing, latencyTargets[1]);
+      }
     }
+
+    lastLatencyTarget = [
+      if (groupIsNodes || usedPrimaryPerNode) latencyTargets.first,
+      if (usedFallback) '${latencyTargets[1]}（备用）',
+    ].join(' + ');
+    lastLatencyRaw = _rawLatency(result);
+    return result;
   }
 
   /// Session traffic totals. Throws when the interface is
