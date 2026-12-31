@@ -19,6 +19,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.BridgeOptions
@@ -863,7 +864,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val caps = cm.getNetworkCapabilities(network)
         val lp = if (caps == null) null else cm.getLinkProperties(network)
         val name = lp?.interfaceName
-        val index = if (name.isNullOrEmpty()) -1 else interfaceIndex(name)
+        val index = if (name.isNullOrEmpty()) -1 else resolvedInterfaceIndex(name)
         val reason = InterfaceSelection.rejectionReason(
             hasCapabilities = caps != null,
             hasInternet = caps?.hasCapability(
@@ -924,13 +925,132 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
      * is reporting into the core. The cache sets are concurrent.
      */
     private fun candidateNetworks(cm: ConnectivityManager): Set<Network> {
-        val networks = mutableSetOf<Network>()
-        networks.addAll(activeNetworksCache)
-        cm.activeNetwork?.let { networks.add(it) }
         @Suppress("DEPRECATION")
-        networks.addAll(cm.allNetworks)
-        networks.removeAll(lostNetworks)
-        return networks
+        val all = cm.allNetworks.toList()
+        // 305: lost only evicts the callback cache (onLost removes
+        // the network from activeNetworksCache). Do not subtract
+        // lostNetworks here: a still-usable wlan0 can stay marked
+        // lost when onAvailable/onCapabilitiesChanged never arrives.
+        return InterfaceSelection.unionCandidates(
+            activeNetworksCache,
+            cm.activeNetwork,
+            all
+        )
+    }
+
+
+    /** Positive index, with java.net and a stable name hash as fallbacks. */
+    private fun resolvedInterfaceIndex(name: String): Int {
+        val primary = interfaceIndex(name)
+        val enumerated = if (primary > 0) primary else try {
+            java.net.NetworkInterface.getByName(name)?.index ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+        return InterfaceSelection.resolveInterfaceIndex(primary, enumerated, name)
+    }
+
+    private fun linkAddressesOf(lp: LinkProperties?, name: String): List<String> {
+        val fromLp = lp?.linkAddresses?.mapNotNull { la ->
+            val host = la.address?.hostAddress ?: return@mapNotNull null
+            if (la.address is Inet6Address && host.contains('%')) null
+            else "$host/${la.prefixLength}"
+        } ?: emptyList()
+        if (fromLp.isNotEmpty()) return fromLp
+        return try {
+            val iface = java.net.NetworkInterface.getByName(name) ?: return emptyList()
+            val addresses = mutableListOf<String>()
+            for (addr in iface.interfaceAddresses) {
+                val host = addr.address?.hostAddress ?: continue
+                if (addr.address is Inet6Address && host.contains('%')) continue
+                addresses.add("$host/${addr.networkPrefixLength}")
+            }
+            addresses
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * 305 last resort: Wi-Fi / cellular / ethernet, not tun, has an
+     * address. Bypasses lost exclusion (candidateNetworks no longer
+     * subtracts lost) and captive exclusion.
+     */
+    private fun fallbackPhysicalCandidate(): NetCandidate? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        val active = cm.activeNetwork
+        val built = mutableListOf<Pair<InterfaceSelection.FallbackHint, NetCandidate>>()
+        for (network in candidateNetworks(cm)) {
+            val caps = cm.getNetworkCapabilities(network)
+            val lp = cm.getLinkProperties(network)
+            val name = lp?.interfaceName ?: continue
+            val tun = isTunName(name)
+            val vpn = InterfaceSelection.isVpnInterface(
+                capabilitiesPresent = caps != null,
+                transportVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+                notVpn = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true,
+                tunName = tun
+            )
+            val wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                (caps == null && (name.startsWith("wlan") || name.startsWith("wifi")))
+            val cellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
+                (caps == null && (name.startsWith("rmnet") || name.startsWith("ccmni")))
+            val ethernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true ||
+                (caps == null && name.startsWith("eth"))
+            val addresses = linkAddressesOf(lp, name)
+            val index = resolvedInterfaceIndex(name)
+            val expensive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
+            var score = when {
+                ethernet -> 300
+                wifi -> 200
+                cellular -> 100
+                else -> 0
+            }
+            val hint = InterfaceSelection.FallbackHint(
+                name = name,
+                index = index,
+                wifi = wifi,
+                cellular = cellular,
+                ethernet = ethernet,
+                tun = tun,
+                vpn = vpn,
+                hasAddress = addresses.isNotEmpty(),
+                score = score,
+                isActive = network == active
+            )
+            val candidate = NetCandidate(
+                network = network,
+                info = InterfaceSelection.Candidate(
+                    name = name,
+                    index = index,
+                    expensive = expensive,
+                    validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+                    captivePortal = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true,
+                    score = score,
+                    isActive = network == active
+                )
+            )
+            built.add(hint to candidate)
+        }
+        val picked = InterfaceSelection.selectFallback(built.map { it.first }) ?: return null
+        val chosen = built.firstOrNull { it.first === picked }?.second
+        if (chosen != null) {
+            CoreLog.i(
+                "fallback physical candidate ${chosen.name} index=${chosen.index}"
+            )
+        }
+        return chosen
+    }
+
+    private fun logWatchdogCandidateSummary() {
+        val candidates = gatherCandidates()
+        val selected = selectDefaultInterface()
+        val text = if (candidates.isEmpty()) "none" else candidates.joinToString(", ") {
+            "${it.name}#${it.index}"
+        }
+        CoreLog.i(
+            "watchdog candidates: $text; selected=${selected?.name ?: "none"}"
+        )
     }
 
     private fun gatherCandidates(): List<NetCandidate> {
@@ -950,8 +1070,10 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun selectDefaultInterface(): NetCandidate? {
         val candidates = gatherCandidates()
         val picked = InterfaceSelection.selectDefault(candidates.map { it.info })
-            ?: return null
-        return candidates.firstOrNull { it.info === picked }
+        if (picked != null) {
+            return candidates.firstOrNull { it.info === picked }
+        }
+        return fallbackPhysicalCandidate()
     }
 
     /** Caller must hold [interfaceMonitorLock]. */
@@ -1174,6 +1296,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             try {
                 refreshDefaultInterface("watchdog")
+                logWatchdogCandidateSummary()
             } catch (e: Throwable) {
                 CoreLog.w("watchdog refresh failed: $e")
             } finally {
@@ -1203,6 +1326,9 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         } finally {
             interfaceMonitorLock.unlock()
         }
+        // 305 supplement: drop stale lost marks when the monitor starts.
+        // This does not replace removing the removeAll exclusion.
+        lostNetworks.clear()
         val cm = getSystemService(ConnectivityManager::class.java)
         // Unregister/register OUTSIDE any lock (304): system callback
         // delivery must never queue behind monitor state.
@@ -1433,17 +1559,23 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 val lp = cm.getLinkProperties(network) ?: continue
                 val name = lp.interfaceName ?: continue
                 val caps = cm.getNetworkCapabilities(network)
-                val isVpn = caps?.hasTransport(
-                    NetworkCapabilities.TRANSPORT_VPN
-                ) == true || caps?.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_NOT_VPN
-                ) != true
-                if (isVpn || isTunName(name)) {
+                val isVpn = InterfaceSelection.isVpnInterface(
+                    capabilitiesPresent = caps != null,
+                    transportVpn = caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_VPN
+                    ) == true,
+                    notVpn = caps?.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_NOT_VPN
+                    ) == true,
+                    tunName = isTunName(name)
+                )
+                if (isVpn) {
                     // Never offer the tunnel itself as outbound.
+                    // Missing capabilities are not treated as VPN (305).
                     vpnIfaceNames.add(name)
                     continue
                 }
-                if (!seenNames.add(name)) continue
+                if (name in seenNames) continue
                 var addresses = lp.linkAddresses.mapNotNull { la ->
                     val host = la.address?.hostAddress ?: return@mapNotNull null
                     if (la.address is Inet6Address && host.contains('%')) {
@@ -1457,8 +1589,12 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         ?: emptyList()
                 }
                 if (addresses.isEmpty()) continue
+                if (InterfaceSelection.reservesSeenName(true)) {
+                    seenNames.add(name)
+                }
                 val ni = NetworkInterface()
-                ni.index = interfaceIndex(name)
+                ni.index = resolvedInterfaceIndex(name)
+                ni.flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
                 ni.setMTU(mtuOf(name))
                 ni.name = name
                 ni.addresses = StringListIterator(addresses)
@@ -1501,7 +1637,12 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             val addresses = enumAddresses(iface)
             if (addresses.isEmpty()) continue
             val ni = NetworkInterface()
-            ni.index = iface.index
+            ni.index = InterfaceSelection.resolveInterfaceIndex(
+                iface.index,
+                iface.index,
+                name
+            )
+            ni.flags = OsConstants.IFF_UP or OsConstants.IFF_RUNNING
             ni.setMTU(mtuOf(name))
             ni.name = name
             ni.addresses = StringListIterator(addresses)

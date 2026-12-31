@@ -105,6 +105,13 @@ object InterfaceSelection {
                 requireValidated = false,
                 excludeCaptivePortal = true
             )
+            // 305: a captive-portal candidate is still better than
+            // reporting none. none is only for zero physical candidates.
+            ?: select(
+                candidates,
+                requireValidated = false,
+                excludeCaptivePortal = false
+            )
 
     enum class NoneDecision {
         /** Empty sample is still inside the debounce window: keep the
@@ -164,4 +171,87 @@ object InterfaceSelection {
         index <= 0 -> "no-interface-index"
         else -> null
     }
+
+    /**
+     * 305: lost networks are only removed from the callback cache.
+     * They stay eligible here, because allNetworks / activeNetwork can
+     * still list a network that was marked lost and never reported
+     * available again. A truly gone network is dropped later when its
+     * capabilities or link properties are missing.
+     */
+    fun <T> unionCandidates(
+        cache: Collection<T>,
+        active: T?,
+        all: Collection<T>
+    ): Set<T> {
+        val networks = LinkedHashSet<T>()
+        networks.addAll(cache)
+        if (active != null) networks.add(active)
+        networks.addAll(all)
+        return networks
+    }
+
+    /**
+     * 305: missing capabilities are not proof of a VPN. Only an
+     * explicit VPN transport, or an explicit missing NOT_VPN
+     * capability, marks the interface as the tunnel.
+     */
+    fun isVpnInterface(
+        capabilitiesPresent: Boolean,
+        transportVpn: Boolean,
+        notVpn: Boolean,
+        tunName: Boolean
+    ): Boolean {
+        if (tunName) return true
+        if (!capabilitiesPresent) return false
+        return transportVpn || !notVpn
+    }
+
+    /** Empty-address entries must not reserve the interface name. */
+    fun reservesSeenName(hasAddresses: Boolean): Boolean = hasAddresses
+
+    /**
+     * 305: if both if_nametoindex and java.net fail, keep a stable
+     * positive index derived from the name so the interface is not
+     * dropped and the default-interface report uses the same index.
+     * Index -1 is treated by the core as "none".
+     */
+    fun resolveInterfaceIndex(primary: Int, enumerated: Int, name: String): Int {
+        if (primary > 0) return primary
+        if (enumerated > 0) return enumerated
+        if (name.isEmpty()) return -1
+        val hashed = name.hashCode() and 0x7fffffff
+        return if (hashed == 0) 1 else hashed
+    }
+
+    data class FallbackHint(
+        val name: String,
+        val index: Int,
+        val wifi: Boolean,
+        val cellular: Boolean,
+        val ethernet: Boolean,
+        val tun: Boolean,
+        val vpn: Boolean,
+        val hasAddress: Boolean,
+        val score: Int,
+        val isActive: Boolean = false
+    )
+
+    /**
+     * Last resort when the normal tiers found nothing: a Wi-Fi,
+     * cellular or ethernet interface that is not the tunnel and has
+     * an address. Captive and lost state are intentionally ignored.
+     */
+    fun selectFallback(hints: List<FallbackHint>): FallbackHint? {
+        val tier = hints.filter {
+            !it.tun && !it.vpn && it.hasAddress && it.index > 0 &&
+                (it.wifi || it.cellular || it.ethernet)
+        }
+        if (tier.isEmpty()) return null
+        tier.firstOrNull { it.isActive }?.let { return it }
+        return tier.maxByOrNull { it.score }
+    }
+
+    /** Linux IFF_UP | IFF_RUNNING, matching OsConstants on Android. */
+    const val INTERFACE_FLAGS_UP_RUNNING = 0x1 or 0x40
 }

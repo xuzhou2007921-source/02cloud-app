@@ -419,6 +419,56 @@ String truncateLog(String text, {int maxChars = 60000, int maxLines = 800}) {
   return '（日志太长，只保留最后 $maxLines 行以内，前面已省略）\n$out';
 }
 
+
+/// Last diagnostic lines that tail truncation would otherwise drop.
+/// Placed after the export header so a long DNS flood cannot hide them.
+String diagnosticLogSummary(String body) {
+  const markers = <String, String>{
+    'monitor': 'interface monitor',
+    'default': 'default interface',
+    'getInterfaces': 'getInterfaces',
+    'rejected': 'interface candidate rejected',
+    'no usable': 'no usable',
+  };
+  final last = <String, String>{};
+  for (final line in body.split('\n')) {
+    for (final entry in markers.entries) {
+      if (line.contains(entry.value)) last[entry.key] = line;
+    }
+  }
+  if (last.isEmpty) return '';
+  final lines = <String>['（诊断摘要，截断前保留）'];
+  for (final key in markers.keys) {
+    final line = last[key];
+    if (line != null) lines.add(line);
+  }
+  return lines.join('\n');
+}
+
+/// Collapse consecutive repeats of DNS / no-available-interface errors.
+String foldRepeatedLogLines(String text) {
+  final lines = text.split('\n');
+  final out = <String>[];
+  var i = 0;
+  while (i < lines.length) {
+    var j = i + 1;
+    while (j < lines.length && lines[j] == lines[i]) {
+      j++;
+    }
+    final count = j - i;
+    final line = lines[i];
+    final foldable = line.contains('no available network interface') ||
+        line.toLowerCase().contains('dns');
+    if (count > 1 && foldable) {
+      out.add('$line （重复 $count 次）');
+    } else {
+      out.addAll(lines.sublist(i, j));
+    }
+    i = j;
+  }
+  return out.join('\n');
+}
+
 /// Assemble the shareable log text: a small context header (app
 /// version, time, node name, route mode, health — never any secret
 /// or node address) plus the sanitized, truncated body.
@@ -466,8 +516,12 @@ String formatLogExport({
       '----------------------------------------',
     ].join('\n'),
   );
-  final clean = truncateLog(sanitizeLog(body)).trim();
-  return '$header\n${clean.isEmpty ? '（暂无日志）' : clean}';
+  final sanitized = sanitizeLog(body);
+  final summary = diagnosticLogSummary(sanitized);
+  final clean = truncateLog(foldRepeatedLogLines(sanitized)).trim();
+  final bodyText = clean.isEmpty ? '（暂无日志）' : clean;
+  if (summary.isEmpty) return '$header\n$bodyText';
+  return '$header\n$summary\n$bodyText';
 }
 
 enum CoreErrorKind {

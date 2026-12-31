@@ -50,9 +50,12 @@ class InterfaceSelectionTest {
     }
 
     @Test
-    fun captivePortalOnlyYieldsNull() {
+    fun captivePortalOnlyIsReported() {
         val wifi = candidate("wlan0", validated = false, captivePortal = true)
-        assertNull(InterfaceSelection.selectDefault(listOf(wifi)))
+        assertEquals(
+            "wlan0",
+            InterfaceSelection.selectDefault(listOf(wifi))?.name
+        )
     }
 
     @Test
@@ -206,4 +209,89 @@ class InterfaceSelectionTest {
             )
         )
     }
+
+    // 3.0.0+305: lost networks stay eligible for selection.
+    @Test
+    fun lostNetworkStaysInCandidateUnion() {
+        val union = InterfaceSelection.unionCandidates(
+            cache = listOf("wlan0"),
+            active = "wlan0",
+            all = listOf("wlan0", "rmnet0")
+        )
+        assertTrue(union.contains("wlan0"))
+        assertTrue(union.contains("rmnet0"))
+    }
+
+    @Test
+    fun missingCapabilitiesAreNotVpn() {
+        assertFalse(
+            InterfaceSelection.isVpnInterface(
+                capabilitiesPresent = false,
+                transportVpn = false,
+                notVpn = false,
+                tunName = false
+            )
+        )
+        assertTrue(
+            InterfaceSelection.isVpnInterface(
+                capabilitiesPresent = true,
+                transportVpn = false,
+                notVpn = false,
+                tunName = false
+            )
+        )
+        assertTrue(
+            InterfaceSelection.isVpnInterface(
+                capabilitiesPresent = false,
+                transportVpn = false,
+                notVpn = false,
+                tunName = true
+            )
+        )
+    }
+
+    @Test
+    fun emptyAddressesDoNotReserveName() {
+        assertFalse(InterfaceSelection.reservesSeenName(false))
+        assertTrue(InterfaceSelection.reservesSeenName(true))
+    }
+
+    @Test
+    fun missingIndexGetsStablePositiveFallback() {
+        val hashed = InterfaceSelection.resolveInterfaceIndex(-1, -1, "wlan0")
+        assertTrue(hashed > 0)
+        assertEquals(
+            hashed,
+            InterfaceSelection.resolveInterfaceIndex(-1, 0, "wlan0")
+        )
+        assertEquals(7, InterfaceSelection.resolveInterfaceIndex(7, 3, "wlan0"))
+        assertEquals(3, InterfaceSelection.resolveInterfaceIndex(-1, 3, "wlan0"))
+    }
+
+    @Test
+    fun fallbackPicksPhysicalInterfaceWithAddress() {
+        val tun = InterfaceSelection.FallbackHint(
+            name = "tun0", index = 9, wifi = false, cellular = false,
+            ethernet = false, tun = true, vpn = true, hasAddress = true, score = 900
+        )
+        val wifi = InterfaceSelection.FallbackHint(
+            name = "wlan0", index = 4, wifi = true, cellular = false,
+            ethernet = false, tun = false, vpn = false, hasAddress = true, score = 200
+        )
+        val empty = InterfaceSelection.FallbackHint(
+            name = "wlan1", index = 5, wifi = true, cellular = false,
+            ethernet = false, tun = false, vpn = false, hasAddress = false, score = 250
+        )
+        assertEquals(
+            "wlan0",
+            InterfaceSelection.selectFallback(listOf(tun, empty, wifi))?.name
+        )
+        assertNull(InterfaceSelection.selectFallback(listOf(tun, empty)))
+    }
+
+    @Test
+    fun interfaceFlagsAreUpAndRunning() {
+        assertEquals(0x41, InterfaceSelection.INTERFACE_FLAGS_UP_RUNNING)
+    }
+
 }
