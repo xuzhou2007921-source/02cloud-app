@@ -10,6 +10,7 @@ import 'package:cloud/src/portal_api.dart';
 import 'package:cloud/src/sha256.dart';
 import 'package:cloud/src/storage.dart';
 import 'package:cloud/src/updater.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -272,6 +273,22 @@ makeState() async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  // Storage requires the platform secure channel on Windows/Android
+  // and refuses plaintext fallback there; mock it like
+  // state_health_test.dart or saveToken throws on Windows CI.
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+        const MethodChannel('com.portal02.cloud/secure'),
+        (call) async {
+          final value = (call.arguments as Map)['value'] as String;
+          return switch (call.method) {
+            'encrypt' => 'enc:$value',
+            'decrypt' => value.startsWith('enc:') ? value.substring(4) : null,
+            _ => null,
+          };
+        },
+      );
+
   test('308 grace is a 90s time window, not one-shot', () {
     final start = DateTime(2027, 1, 1, 0, 0, 0);
     bool at(int sec, {bool healthy = false}) => firstProbeGraceActive(
@@ -500,9 +517,11 @@ void main() {
       size: data.length,
       buildCode: 308,
     );
+    // Updater names the partial file after the platform package
+    // extension (exe on Windows, apk elsewhere).
     File partFile() => File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}'
-      '02cloud-update-3.0.0+308.apk.part',
+      '02cloud-update-3.0.0+308.${Platform.isWindows ? 'exe' : 'apk'}.part',
     );
 
     test('corrupt resumed chunk is re-downloaded, good chunk kept', () async {
