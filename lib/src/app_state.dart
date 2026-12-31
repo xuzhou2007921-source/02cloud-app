@@ -306,6 +306,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// 308: _authenticate mutex (double Enter / double tap).
   bool _authInFlight = false;
 
+  /// 310: a subscription reset is in flight (UI spinner/disable).
+  bool resettingSubscription = false;
+
+  /// 310: confirm/progress dialog flow is open (double-tap guard).
+  bool resetFlowActive = false;
+
   /// Bumped on every logout. A connect that started under an older
   /// session generation must abort instead of bringing the tunnel
   /// up after logout — even when logout's 90s wait timed out while
@@ -327,10 +333,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// a flapping probe cannot restart the core every few seconds
   /// (2026-12-31 Windows log: 3 starts in 22s).
   DateTime? _lastCoreStartedAt;
+
+  /// Signature of the node list the running core was started with
+  /// ('' = unknown, e.g. takeover). The reset recheck only skips
+  /// its reconnect when the tunnel provably runs current nodes.
+  String _coreStartNodesSig = '';
   DateTime? _lastAutoReconnectAt;
   Timer? _deferredHealTimer;
   Timer? _connectWatchdogTimer;
   Timer? _deferredNodeReconnectTimer;
+  Timer? _resetRecheckTimer;
 
   /// Recent reconnects (time + plain reason), newest last, kept in
   /// memory for the log export header. No secrets, no addresses.
@@ -681,7 +693,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       }());
     } else if (s == CoreState.running) {
       lastError = null;
-      if (was != CoreState.running) _lastCoreStartedAt = DateTime.now();
+      if (was != CoreState.running) {
+        _lastCoreStartedAt = DateTime.now();
+        if (!_connectInProgress) _coreStartNodesSig = '';
+      }
       if (health == HealthState.disconnected ||
           health == HealthState.connecting) {
         health = HealthState.checking;
@@ -781,6 +796,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     _deferredHealTimer?.cancel();
     _connectWatchdogTimer?.cancel();
     _deferredNodeReconnectTimer?.cancel();
+    _resetRecheckTimer?.cancel();
     super.dispose();
   }
 
@@ -1278,8 +1294,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
 
     final droppedNodes = <String>[];
-    Future<void> startOnce(String? dir) => core.start(
-      (plan) => SingBoxConfig.buildJson(
+    // Pin the signature of the nodes the config was actually built
+    // from, captured inside the build callback: core.start can
+    // take tens of seconds (UAC), and a refresh landing meanwhile
+    // must not make the tunnel look like it runs the new nodes.
+    var builtNodesSig = '';
+    Future<void> startOnce(String? dir) => core.start((plan) {
+      builtNodesSig = nodesSignature(nodes);
+      return SingBoxConfig.buildJson(
         nodes: nodes,
         mode: routeMode,
         clashSecret: _clashSecret!,
@@ -1299,9 +1321,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         onNodeWarning: (name, warning) {
           _trace('node "$name": $warning');
         },
-      ),
-      clashSecret: _clashSecret!,
-    );
+      );
+    }, clashSecret: _clashSecret!);
 
     try {
       try {
@@ -1337,6 +1358,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _clash = _clashFactory(_clashSecret!, core.clashPort);
       _takeoverAttempted = false;
       _lastCoreStartedAt = DateTime.now();
+      _coreStartNodesSig = builtNodesSig;
       // Windows UAC-declined fallback must never be silent.
       final c = core;
       if (c is WindowsCore && c.fellBackToSystemProxy) {
@@ -1526,6 +1548,419 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// 310: reset the subscription from inside the app. The website
+  /// rotates the subscription link and the node credentials, so
+  /// configs already imported on other devices stop working; this
+  /// device pulls the new nodes right away and, when connected,
+  /// reconnects with the new credentials. A failed reset keeps
+  /// the old nodes untouched. Returns true when the reset is done
+  /// (even if the automatic reconnect still needs a manual tap).
+  Future<bool> resetSubscription() async {
+    final t = token;
+    if (t == null) {
+      _emitNotice('请先登录再重置订阅');
+      return false;
+    }
+    if (_opBusy) {
+      _emitNotice('正在处理上一次操作，请稍等');
+      return false;
+    }
+    _syncCoreState();
+    if (transitioning) {
+      // A wedged start/stop holds no op lock; resetting now would
+      // leave that tunnel on dead credentials with nobody to
+      // reconnect it.
+      _emitNotice('正在连接或断开，请稍等再重置订阅');
+      return false;
+    }
+    _acquireOp('reset-subscription');
+    resettingSubscription = true;
+    // A deferred node-change reconnect must not fire on top of
+    // the reset reconnect.
+    _deferredNodeReconnectTimer?.cancel();
+    notifyListeners();
+
+    // Pull the node list and prove the credentials actually
+    // changed. A concurrent refresh can supersede ours and make
+    // refresh() report success without applying anything, so
+    // "refresh ok" alone never counts as "new nodes pulled".
+    Future<({bool changed, bool refreshOk})> pullNewNodes(
+      List<PortalNode> before,
+    ) async {
+      var refreshOk = false;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        // refresh() can report success while superseded (nothing
+        // applied). Only a moved _lastRefreshOkAt proves this pull
+        // actually landed fresh server data.
+        final stampBefore = _lastRefreshOkAt;
+        final ok = await refresh(silent: true, allowReconnect: false);
+        // OR-accumulate: one landed pull already proves the state
+        // at that moment; a later failed attempt must not downgrade
+        // the conclusion.
+        refreshOk = refreshOk || (ok && _lastRefreshOkAt != stampBefore);
+        if (nodesChanged(before, nodes)) {
+          return (changed: true, refreshOk: refreshOk);
+        }
+      }
+      return (changed: nodesChanged(before, nodes), refreshOk: refreshOk);
+    }
+
+    Future<void> invalidateNodeFreshness() async {
+      // The cached nodes may be dead; force the next connect to
+      // refresh instead of trusting them as fresh — in memory and
+      // on disk, so an app restart cannot resurrect them.
+      _lastRefreshOkAt = null;
+      nodesVerified = false;
+      await storage.clearNodesCache();
+    }
+
+    // Set once rotation is confirmed (or proven by changed nodes):
+    // an unexpected error after that point must still stop a tunnel
+    // running on dead credentials instead of only showing a notice.
+    var rotationConfirmed = false;
+    var wasConnected = false;
+    try {
+      wasConnected = connected;
+      // Fresh baseline first: "nodes changed" only proves THIS
+      // reset rotated if the snapshot was current. A stale local
+      // list (rotated on another device, node dropped) would make
+      // an ambiguous 409/timeout look like a proven rotation.
+      final preBaseline = List<PortalNode>.of(nodes);
+      final baselineStamp = _lastRefreshOkAt;
+      final baselineOk = await refresh(
+        silent: true,
+        allowReconnect: false,
+        timeout: const Duration(seconds: 8),
+      );
+      final baselineLanded = baselineOk && _lastRefreshOkAt != baselineStamp;
+      bool disconnectQueued() =>
+          _queuedDisconnect &&
+          _queuedDisconnectOpId == _opId &&
+          _queuedDisconnectSessionGen == _sessionGen;
+      // Baseline absorbed a prior rotation and the tunnel is not
+      // (yet) on the fresh nodes. Kept separate from wasConnected:
+      // overwriting wasConnected with the post-failure state lost
+      // the reconnect intent and every later branch then claimed
+      // success over a dead/disconnected tunnel.
+      var baselineReconnectFailed = false;
+      Future<bool> retryBaselineReconnect() async {
+        try {
+          await _reconnectInternal(reason: '节点已更新，用新节点重连', healInline: false);
+          baselineReconnectFailed = false;
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      if (wasConnected && nodesChanged(preBaseline, nodes)) {
+        // The baseline absorbed a rotation done elsewhere: the
+        // tunnel still runs dead credentials. Reconnect onto the
+        // fresh nodes BEFORE resetting, or every later branch
+        // (deduped/ambiguous/definite-failure) would wrongly
+        // conclude "unchanged, old config still works". A queued
+        // disconnect wins: never resurrect a tunnel (or pop UAC)
+        // the user just asked to stop.
+        _trace('reset subscription baseline absorbed prior rotation');
+        if (!disconnectQueued()) {
+          baselineReconnectFailed = !(await retryBaselineReconnect());
+        }
+      }
+      final before = List<PortalNode>.of(nodes);
+      var nodesPulled = false;
+      var deduped = false;
+      var ambiguousUncertain = false;
+      _trace('reset subscription start connected=$wasConnected');
+      try {
+        deduped = await api.resetSubscription(t);
+        if (!deduped) rotationConfirmed = true;
+        // This reset's outcome supersedes any pending recheck from
+        // an earlier ambiguous attempt. (Definite failure below
+        // deliberately keeps it: that earlier rotation may still
+        // land, and the recheck is the only safety net.)
+        _resetRecheckTimer?.cancel();
+      } on PortalException catch (e) {
+        if (e.isAuth) {
+          _resetRecheckTimer?.cancel();
+          await markAuthExpired();
+          return false;
+        }
+        if (e.status == null || e.status! >= 500 || e.status == 409) {
+          // Ambiguous: the rotation may already have happened and
+          // only the answer was lost. Changed credentials prove
+          // it did; unchanged proves nothing either way.
+          final pull = await pullNewNodes(before);
+          if (!pull.changed) {
+            _trace('reset subscription ambiguous, nodes unchanged');
+            if (pull.refreshOk && !authExpired) {
+              // Refresh landed and credentials are unchanged: the
+              // rotation has not happened yet (e.g. another reset
+              // held the lock). It could still land seconds later
+              // (409 = someone else's reset in flight), so keep the
+              // working tunnel for now but re-check shortly and
+              // reconnect if the credentials do change.
+              _scheduleResetRecheck(before);
+              if (baselineReconnectFailed && !disconnectQueued()) {
+                final ok = await retryBaselineReconnect();
+                _emitNotice(
+                  !ok
+                      ? '重置可能没执行，节点已经更新过，自动重连没成功，请点连接。'
+                      : hasProblem
+                      ? '重置可能没执行，已用最新节点重新连接，但节点暂时测不通，请稍等或换个节点。'
+                      : '重置可能没执行，已用最新节点重新连接。请稍后再试。',
+                );
+              } else {
+                _emitNotice('重置可能没执行，旧配置暂时还能用。请稍后再试；如果之后连不上，回首页点刷新再重新连接。');
+              }
+            } else {
+              await invalidateNodeFreshness();
+              _emitNotice(
+                authExpired
+                    ? '登录已过期，请重新登录后再确认节点。旧配置可能已经失效。'
+                    : '重置结果不确定，旧配置可能已经失效。请回首页点刷新确认节点，连接不上就重新连接。',
+              );
+            }
+            return false;
+          }
+          _trace('reset subscription ambiguous, new nodes pulled');
+          nodesPulled = true;
+          rotationConfirmed = true;
+          _resetRecheckTimer?.cancel();
+          if (!baselineLanded) {
+            // Baseline never landed, so "changed" may be a prior
+            // rotation, not this reset — which may still land
+            // later. Reconnect with the pulled nodes now, and let
+            // the recheck catch a second change.
+            ambiguousUncertain = true;
+            _scheduleResetRecheck(List<PortalNode>.of(nodes));
+          }
+        } else {
+          _trace('reset subscription failed status=${e.status}');
+          if (baselineReconnectFailed && !disconnectQueued()) {
+            final ok = await retryBaselineReconnect();
+            _emitNotice(
+              !ok
+                  ? '重置失败：${e.message}。节点已经更新过，自动重连没成功，请点连接。'
+                  : hasProblem
+                  ? '重置失败：${e.message}。已用新节点重新连接，但节点暂时测不通，请稍等或换个节点。'
+                  : '重置失败：${e.message}。节点已经更新过，已用新节点重新连接。',
+            );
+          } else {
+            _emitNotice(
+              e.status == 400
+                  ? '重置失败：${e.message}。'
+                  : '重置失败：${e.message}。旧配置还能用。',
+            );
+          }
+          return false;
+        }
+      }
+      // Reset done server-side: old credentials are dead. Pull the
+      // new nodes before doing anything else, and verify they
+      // really are the new ones.
+      final pull = nodesPulled
+          ? (changed: true, refreshOk: true)
+          : await pullNewNodes(before);
+      if (deduped && !pull.changed) {
+        // Server deduped: this account was reset seconds ago and
+        // nothing rotated again. Unchanged nodes here mean "already
+        // latest" when the pull landed — never disconnect a working
+        // tunnel over it. If the pull did not land we cannot tell
+        // whether our nodes predate that rotation, so force a
+        // refresh before the next connect but keep the tunnel.
+        _trace('reset subscription deduped, nodes unchanged');
+        if (baselineReconnectFailed && !disconnectQueued()) {
+          // Nodes are latest but the tunnel never made it onto
+          // them (baseline reconnect failed): retry now instead
+          // of claiming everything is fine.
+          final ok = await retryBaselineReconnect();
+          _emitNotice(
+            !ok
+                ? '刚刚已经重置过，节点已是最新，但自动重连没成功，请点连接。其他设备要重新导入。'
+                : hasProblem
+                ? '刚刚已经重置过，已用最新节点重新连接，但节点暂时测不通，请稍等或换个节点。其他设备要重新导入。'
+                : '刚刚已经重置过，已用最新节点重新连接。其他设备要重新导入。',
+          );
+        } else if (pull.refreshOk && !authExpired) {
+          _emitNotice('刚刚已经重置过，当前配置就是最新的。其他设备要重新导入。');
+        } else {
+          try {
+            await invalidateNodeFreshness();
+          } catch (_) {}
+          _emitNotice(
+            authExpired
+                ? '刚刚已经重置过，但登录已过期。请重新登录拉新节点。其他设备要重新导入。'
+                : '刚刚已经重置过，但新节点没确认下来。请回首页点刷新确认节点。其他设备要重新导入。',
+          );
+        }
+        return true;
+      }
+      if (!pull.changed) {
+        _trace('reset subscription done, new nodes not pulled');
+        if (wasConnected) {
+          // The running tunnel uses dead credentials; stop it
+          // instead of leaving a black hole that looks connected.
+          // Stop first: invalidate must not block the disconnect.
+          try {
+            await _disconnectInternal();
+          } catch (_) {}
+        }
+        try {
+          await invalidateNodeFreshness();
+        } catch (_) {}
+        final reason = refreshError ?? '';
+        _emitNotice(
+          authExpired
+              ? '已重置，但登录已过期。请重新登录拉新节点。其他设备要重新导入。'
+              : reason.contains('到期')
+              ? '已重置，但账号已到期，请联系管理员延期。其他设备要重新导入。'
+              : reason.contains('停用')
+              ? '已重置，但账号已停用，请联系管理员。其他设备要重新导入。'
+              : reason.contains('流量')
+              ? '已重置，但本月流量已用完。其他设备要重新导入。'
+              : '已重置，但新节点没拉下来。请检查网络，回首页点刷新后再连接。其他设备要重新导入。',
+        );
+        return true;
+      }
+      if (nodes.isEmpty) {
+        _emitNotice('已重置，但暂时没有可用节点。其他设备要重新导入。');
+        return true;
+      }
+      final disconnectQueuedForThisOp =
+          _queuedDisconnect &&
+          _queuedDisconnectOpId == _opId &&
+          _queuedDisconnectSessionGen == _sessionGen;
+      if (wasConnected && !disconnectQueuedForThisOp) {
+        try {
+          await _reconnectInternal(reason: '重置订阅后用新节点重连', healInline: false);
+          _emitNotice(
+            ambiguousUncertain
+                ? '重置结果不确定，已用最新节点重新连接。如果之后连不上，回首页点刷新再重新连接。'
+                : hasProblem
+                ? '已重置订阅并重新连接，但节点暂时测不通，请稍等或换个节点。其他设备要重新导入。'
+                : '已重置订阅，并用新节点重新连接。其他设备要重新导入。',
+          );
+        } catch (_) {
+          _emitNotice('已重置订阅并拉到新节点，自动重连没成功，请点连接。其他设备要重新导入。');
+        }
+      } else {
+        // Not connected, or the user queued a disconnect during
+        // the reset: do not reconnect just to be disconnected.
+        _emitNotice(
+          ambiguousUncertain
+              ? '重置结果不确定，新节点已拉好。如果之后连不上，回首页点刷新再重新连接。'
+              : disconnectQueuedForThisOp
+              ? '已重置订阅，新节点已拉好，马上按你的操作断开。其他设备要重新导入。'
+              : '已重置订阅，新节点已拉好。其他设备要重新导入。',
+        );
+      }
+      _trace('reset subscription done');
+      return true;
+    } catch (_) {
+      _trace('reset subscription unexpected error');
+      if (rotationConfirmed) {
+        // Rotation already happened: do not leave a tunnel on dead
+        // credentials or stale nodes marked verified.
+        if (wasConnected) {
+          try {
+            await _disconnectInternal();
+          } catch (_) {}
+        }
+        try {
+          _lastRefreshOkAt = null;
+          nodesVerified = false;
+          await storage.clearNodesCache();
+        } catch (_) {}
+        _emitNotice('已重置，但处理时出了点问题，旧配置已经失效。请回首页点刷新拉新节点再连接。其他设备要重新导入。');
+      } else {
+        _emitNotice('重置时出了点问题，请回首页点刷新确认节点。');
+      }
+      return false;
+    } finally {
+      resettingSubscription = false;
+      _releaseOp();
+    }
+  }
+
+  /// After an ambiguous reset that looked unexecuted: the rotation
+  /// may still land seconds later (409 = another reset in flight).
+  /// Re-check once; if credentials changed under a live tunnel,
+  /// reconnect with the new ones instead of black-holing.
+  void _scheduleResetRecheck(List<PortalNode> before, [int attempt = 0]) {
+    _resetRecheckTimer?.cancel();
+    final gen = _sessionGen;
+    // _sessionGen only moves on logout; an auth-expired re-login as
+    // another account keeps it. Pin the account too, or the old
+    // account's nodes always read as "changed".
+    final account = storage.username;
+    bool stale() =>
+        _disposed ||
+        token == null ||
+        gen != _sessionGen ||
+        storage.username != account;
+    _resetRecheckTimer = Timer(const Duration(seconds: 35), () async {
+      if (stale()) return;
+      if (_opBusy || transitioning) {
+        if (attempt < 3) _scheduleResetRecheck(before, attempt + 1);
+        return;
+      }
+      final stampBefore = _lastRefreshOkAt;
+      final ok = await refresh(silent: true, allowReconnect: false);
+      if (stale()) return;
+      if (!ok || _lastRefreshOkAt == stampBefore) {
+        // Refresh failed or was superseded (nothing applied): the
+        // safety net must not vanish on one network hiccup.
+        if (attempt < 3) _scheduleResetRecheck(before, attempt + 1);
+        return;
+      }
+      if (!nodesChanged(before, nodes)) return;
+      _trace('reset recheck: credentials changed after ambiguous reset');
+      if (nodes.isEmpty) {
+        _emitNotice('订阅已重置，但暂时没有可用节点。其他设备要重新导入。');
+        return;
+      }
+      if (!connected) {
+        _emitNotice('订阅已重置，新节点已拉好。其他设备要重新导入。');
+        return;
+      }
+      if (!hasProblem &&
+          _coreStartNodesSig.isNotEmpty &&
+          _coreStartNodesSig == nodesSignature(nodes)) {
+        // Tunnel provably runs the current nodes (someone already
+        // reconnected after the rotation). Leave it alone —
+        // reconnecting again would re-prompt UAC on Windows. A
+        // mere core restart proves nothing: it may have restarted
+        // on the old credentials.
+        _trace('reset recheck: tunnel already on new nodes, skip');
+        return;
+      }
+      if (!_acquireOp('reset-recheck')) {
+        // A user operation took the lock during our refresh; never
+        // reconnect concurrently or release someone else's lock.
+        if (attempt < 3) _scheduleResetRecheck(before, attempt + 1);
+        return;
+      }
+      try {
+        await _reconnectInternal(reason: '重置订阅后用新节点重连', healInline: false);
+        final disconnectQueued =
+            _queuedDisconnect &&
+            _queuedDisconnectOpId == _opId &&
+            _queuedDisconnectSessionGen == _sessionGen;
+        _emitNotice(
+          disconnectQueued
+              ? '订阅已重置，新节点已拉好，马上按你的操作断开。其他设备要重新导入。'
+              : hasProblem
+              ? '订阅已重置并重新连接，但节点暂时测不通，请稍等或换个节点。其他设备要重新导入。'
+              : '订阅已重置，并用新节点重新连接。其他设备要重新导入。',
+        );
+      } catch (_) {
+        _emitNotice('订阅已重置并拉到新节点，自动重连没成功，请点连接。其他设备要重新导入。');
+      } finally {
+        _releaseOp();
+      }
+    });
+  }
+
   /// Disconnect + connect assuming the lock is held. Throws when
   /// the new connection did not actually come up, so callers doing
   /// rollback (routing rules, mode switch) can tell the truth.
@@ -1542,6 +1977,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         reason != '手动重新连接') {
       _emitNotice('需要重新连接，马上会弹出 Windows 授权窗口，请点「是」');
     }
+    if (connected && !hasProblem && !nodesVerified && token != null) {
+      // Healthy tunnel but unverified nodes: confirm fresh nodes
+      // BEFORE disconnecting, or a failed refresh sacrifices a
+      // working connection for nothing. (Problem state skips this:
+      // the tunnel is likely dead already, heal as before.)
+      await refresh(silent: true, allowReconnect: false);
+      if (!nodesVerified) {
+        throw CoreException('节点还没确认好，先保持当前连接，请稍后再试');
+      }
+    }
     await _disconnectInternal();
     // 308: only proceed once really stopped — connecting over a
     // half-stopped core raced the VpnService and faked state.
@@ -1557,7 +2002,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         throw CoreException(healthMessage!);
       }
     }
-    await _connectInternal(refreshFirst: false, healInline: healInline);
+    await _connectInternal(
+      refreshFirst: !nodesVerified,
+      healInline: healInline,
+    );
     _syncCoreState();
     if (!connected) {
       throw CoreException('重新连接失败，请再点一次连接');

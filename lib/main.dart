@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+309`. Same-version
+/// Build number, matching pubspec's `+310`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 309;
+const appBuild = 310;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -3627,6 +3627,26 @@ class _MeTab extends StatelessWidget {
                     if (context.mounted) _snack(context, '已复制管理员 QQ：$qq');
                   },
                 ),
+                const Divider(indent: 51),
+                _SettingRow(
+                  icon: Icons.restart_alt_outlined,
+                  title: '重置订阅',
+                  subtitle: '链接泄露或换设备时用，旧配置立刻失效',
+                  trailing: s.resettingSubscription
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          Icons.chevron_right,
+                          size: 19,
+                          color: _muted(context).withValues(alpha: .7),
+                        ),
+                  onTap: s.resettingSubscription
+                      ? null
+                      : () => _confirmResetSubscription(context, s),
+                ),
               ],
             ),
           ),
@@ -3830,6 +3850,93 @@ class _MeTab extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _confirmResetSubscription(
+    BuildContext context,
+    AppState s,
+  ) async {
+    if (s.resetFlowActive) return;
+    s.resetFlowActive = true;
+    try {
+      await _resetSubscriptionFlow(context, s);
+    } finally {
+      s.resetFlowActive = false;
+    }
+  }
+
+  Future<void> _resetSubscriptionFlow(BuildContext context, AppState s) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('重置订阅？'),
+        content: Text(
+          '重置后，旧的订阅链接和已经导入其他设备的配置立刻不能用了，'
+          '其他设备要重新导入。\n\n'
+          '这个设备会自动换成新节点，正在连接的话会重新连接。'
+          '${_isWindows ? '重新连接时可能会弹出 Windows 授权窗口（个别情况下两次），请点「是」。' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(c, true),
+            style: TextButton.styleFrom(foregroundColor: _redOf(c)),
+            child: const Text('重置'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !context.mounted) return;
+    // Progress dialog while the website rotates credentials and
+    // the app pulls the new nodes (and reconnects when needed).
+    // The result itself is announced via the state's notice.
+    // Capture the navigator now: if the reset ends in auth expiry
+    // the root swaps to the login page and this page's context is
+    // unmounted, but the dialog route must still be closed.
+    final navigator = Navigator.of(context);
+    Route<void>? dialogRoute;
+    var dialogOpen = true;
+    final dialogFuture = showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) {
+        dialogRoute = ModalRoute.of(c);
+        return const PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.5),
+                ),
+                SizedBox(width: 16),
+                Expanded(child: Text('正在重置订阅…')),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    dialogFuture.whenComplete(() => dialogOpen = false);
+    try {
+      await s.resetSubscription();
+    } finally {
+      if (dialogOpen) {
+        // Close this dialog's route specifically, never whatever
+        // happens to be on top of the stack.
+        final route = dialogRoute;
+        if (route != null) {
+          navigator.removeRoute(route);
+        } else {
+          navigator.pop();
+        }
+      }
+    }
   }
 
   Future<void> _confirmLogout(BuildContext context, AppState s) async {

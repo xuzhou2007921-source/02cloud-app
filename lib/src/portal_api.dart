@@ -268,6 +268,27 @@ class PortalApi {
     return nodes;
   }
 
+  /// Reset the subscription from inside the app (310): the website
+  /// rotates the subscription link AND the node credentials, so
+  /// old configs on other devices stop working. The app then
+  /// pulls the new nodes via [config]. A timeout/5xx is ambiguous
+  /// (the rotation may already have happened server-side) — the
+  /// caller checks by refreshing the node list instead of assuming
+  /// the old credentials still work.
+  /// Returns true when the server deduped this reset (same account
+  /// reset within the last 20s, nothing rotated again) — the caller
+  /// must not treat unchanged nodes as a failed pull in that case.
+  Future<bool> resetSubscription(String token) async {
+    final data = await _request(
+      'POST',
+      '/api/client/reset-subscription',
+      token: token,
+      body: {},
+      timeout: const Duration(seconds: 30),
+    );
+    return data['deduped'] == true;
+  }
+
   Future<void> logout(String token) async {
     try {
       await _request('POST', '/api/client/logout', token: token, body: {});
