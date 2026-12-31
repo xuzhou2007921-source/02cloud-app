@@ -818,15 +818,21 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
      * java.net getByName is the fallback; -1 when both fail.
      */
     private fun interfaceIndex(name: String): Int {
-        try {
-            val idx = Os.if_nametoindex(name)
-            if (idx > 0) return idx
-        } catch (_: ErrnoException) {
-        } catch (_: Exception) {
+        // Os.if_nametoindex is API 26+; on Android 7 (minSdk 24) the
+        // call itself throws NoSuchMethodError, so gate on SDK level
+        // and catch Throwable as belt-and-braces — either way the
+        // java.net fallback below must get its chance.
+        if (InterfaceSelection.useIfNametoindex(Build.VERSION.SDK_INT)) {
+            try {
+                val idx = Os.if_nametoindex(name)
+                if (idx > 0) return idx
+            } catch (_: ErrnoException) {
+            } catch (_: Throwable) {
+            }
         }
         return try {
             java.net.NetworkInterface.getByName(name)?.index ?: -1
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             -1
         }
     }
@@ -1102,23 +1108,51 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         scheduleWatchdog(gen)
     }
 
-    private fun scheduleWatchdog(gen: Long) {
+    private fun scheduleWatchdog(
+        gen: Long,
+        delayMs: Long = InterfaceSelection.WATCHDOG_MS
+    ) {
         mainHandler.postDelayed({
-            val alive = interfaceMonitorLock.tryLock().let { locked ->
-                if (!locked) {
-                    false
-                } else {
+            // Lock contention means another refresh is in flight, not
+            // that the watchdog is dead: retry the same generation
+            // shortly. The old code returned without rescheduling,
+            // ending self-heal until the next monitor start.
+            val action = if (!interfaceMonitorLock.tryLock()) {
+                InterfaceSelection.decideWatchdog(
+                    lockAcquired = false,
+                    generationMatches = false,
+                    listenerPresent = false
+                )
+            } else {
+                try {
+                    InterfaceSelection.decideWatchdog(
+                        lockAcquired = true,
+                        generationMatches = gen == watchdogGeneration,
+                        listenerPresent = interfaceListener != null
+                    )
+                } finally {
+                    interfaceMonitorLock.unlock()
+                }
+            }
+            when (action) {
+                InterfaceSelection.WatchdogAction.STOP -> Unit
+                InterfaceSelection.WatchdogAction.RETRY_SOON ->
+                    scheduleWatchdog(
+                        gen,
+                        InterfaceSelection.WATCHDOG_LOCK_RETRY_MS
+                    )
+                InterfaceSelection.WatchdogAction.RUN -> {
                     try {
-                        gen == watchdogGeneration && interfaceListener != null
+                        refreshDefaultInterface("watchdog")
+                    } catch (e: Throwable) {
+                        CoreLog.w("watchdog refresh failed: $e")
                     } finally {
-                        interfaceMonitorLock.unlock()
+                        // Keep the chain alive even if refresh throws.
+                        scheduleWatchdog(gen)
                     }
                 }
             }
-            if (!alive) return@postDelayed
-            refreshDefaultInterface("watchdog")
-            scheduleWatchdog(gen)
-        }, InterfaceSelection.WATCHDOG_MS)
+        }, delayMs)
     }
 
     /** Caller must hold [interfaceMonitorLock]. */

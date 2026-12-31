@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+302`. Same-version
+/// Build number, matching pubspec's `+303```. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 302;
+const appBuild = 303;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.

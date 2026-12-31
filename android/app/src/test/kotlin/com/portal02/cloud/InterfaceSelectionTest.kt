@@ -1,7 +1,9 @@
 package com.portal02.cloud
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -155,5 +157,53 @@ class InterfaceSelectionTest {
         assertEquals("no-interface-name", reason(interfaceName = null))
         assertEquals("tun-interface", reason(isTunName = true))
         assertEquals("no-interface-index", reason(index = -1))
+    }
+
+    // 3.0.0+303 regression: Os.if_nametoindex is API 26+; on
+    // Android 7 (minSdk 24) calling it throws NoSuchMethodError.
+    @Test
+    fun ifNametoindexGatedToApi26() {
+        assertFalse(InterfaceSelection.useIfNametoindex(24))
+        assertFalse(InterfaceSelection.useIfNametoindex(25))
+        assertTrue(InterfaceSelection.useIfNametoindex(26))
+        assertTrue(InterfaceSelection.useIfNametoindex(35))
+    }
+
+    // 3.0.0+303 regression: watchdog lock contention must retry,
+    // not kill the self-heal chain.
+    @Test
+    fun watchdogLockContentionRetries() {
+        assertEquals(
+            InterfaceSelection.WatchdogAction.RETRY_SOON,
+            InterfaceSelection.decideWatchdog(
+                lockAcquired = false,
+                generationMatches = false,
+                listenerPresent = false
+            )
+        )
+        assertEquals(
+            InterfaceSelection.WatchdogAction.RUN,
+            InterfaceSelection.decideWatchdog(
+                lockAcquired = true,
+                generationMatches = true,
+                listenerPresent = true
+            )
+        )
+        assertEquals(
+            InterfaceSelection.WatchdogAction.STOP,
+            InterfaceSelection.decideWatchdog(
+                lockAcquired = true,
+                generationMatches = false,
+                listenerPresent = true
+            )
+        )
+        assertEquals(
+            InterfaceSelection.WatchdogAction.STOP,
+            InterfaceSelection.decideWatchdog(
+                lockAcquired = true,
+                generationMatches = true,
+                listenerPresent = false
+            )
+        )
     }
 }

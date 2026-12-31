@@ -46,9 +46,28 @@ class DialogGuard {
 class Updater {
   static const _channel = MethodChannel('com.portal02.cloud/update');
 
+  /// Mirror path for the update: the domestic mirror endpoint on
+  /// 02yun.top, which 302-redirects (signed, short-lived) to the
+  /// Huawei mirror. Null when the download path is not a plain
+  /// /downloads/<file> name.
+  static String? mirrorPathFor(ClientUpdate update) {
+    final name = update.downloadPath.split('/').last;
+    if (!update.downloadPath.startsWith('/downloads/') ||
+        name.isEmpty ||
+        name.contains('..')) {
+      return null;
+    }
+    return '/download-mirror/$name';
+  }
+
   /// Download [update] to a temp file, reporting (received, total)
-  /// bytes. Throws [PortalException] with a plain-language message on
-  /// any failure; the partial/mismatched file is deleted.
+  /// bytes. Tries the domestic mirror first (in-app update over the
+  /// Singapore path was painfully slow), then falls back to the
+  /// original /downloads/ path on any mirror failure. The mirror is
+  /// plain HTTP, so SHA-256 verification is mandatory either way and
+  /// a mismatch never installs — it triggers the fallback instead.
+  /// Throws [PortalException] with a plain-language message on
+  /// failure; the partial/mismatched file is deleted.
   static Future<File> download(
     String token,
     ClientUpdate update, {
@@ -59,28 +78,92 @@ class Updater {
     if (!update.canInstallInApp) {
       throw PortalException('这次更新需要在 02yun.top 网站上下载安装');
     }
-    final uri = Uri.parse('${PortalApi.baseUrl}${update.downloadPath}');
     final ext = Platform.isWindows ? 'exe' : 'apk';
     final file = File(
       '${Directory.systemTemp.path}${Platform.pathSeparator}'
       '02cloud-update-${update.version}.$ext',
     );
     final client = clientOverride ?? http.Client();
-    IOSink? sink;
-    StreamSubscription<List<int>>? sub;
     // Abort promptly on cancel even if the stream stalls: closing
     // the client breaks the in-flight request.
-    cancel?._onCancel = () {
-      unawaited(sub?.cancel() ?? Future<void>.value());
-      client.close();
-    };
+    cancel?._onCancel = () => client.close();
+    try {
+      final mirrorPath = mirrorPathFor(update);
+      if (mirrorPath != null) {
+        try {
+          return await _downloadFrom(
+            client,
+            Uri.parse('${PortalApi.baseUrl}$mirrorPath'),
+            token: token,
+            update: update,
+            file: file,
+            onProgress: onProgress,
+            cancel: cancel,
+          );
+        } on PortalException catch (e) {
+          // Auth expiry and user cancel are not mirror failures.
+          if (e.status == 401 || (cancel?.cancelled ?? false)) {
+            rethrow;
+          }
+          // Mirror failed (network, hash mismatch, incomplete):
+          // fall through to the Singapore origin below.
+          onProgress(0, update.size);
+        }
+      }
+      return await _downloadFrom(
+        client,
+        Uri.parse('${PortalApi.baseUrl}${update.downloadPath}'),
+        token: token,
+        update: update,
+        file: file,
+        onProgress: onProgress,
+        cancel: cancel,
+      );
+    } finally {
+      cancel?._onCancel = null;
+      if (clientOverride == null) client.close();
+    }
+  }
+
+  /// One download attempt from [uri] (02yun.top, Bearer token).
+  /// Redirects are followed manually so the login token is never
+  /// forwarded to the mirror host: the 302 target is fetched without
+  /// the Authorization header. Verifies size + SHA-256 before
+  /// returning; deletes the file and throws on any failure.
+  static Future<File> _downloadFrom(
+    http.Client client,
+    Uri uri, {
+    required String token,
+    required ClientUpdate update,
+    required File file,
+    required void Function(int received, int total) onProgress,
+    UpdateDownloadCancel? cancel,
+  }) async {
+    IOSink? sink;
+    StreamSubscription<List<int>>? sub;
     try {
       if (cancel?.cancelled ?? false) {
         throw PortalException('已取消下载');
       }
-      final req = http.Request('GET', uri)
-        ..headers['Authorization'] = 'Bearer $token';
-      final resp = await client.send(req).timeout(const Duration(seconds: 30));
+      var resp = await _get(client, uri, token: token);
+      // Follow up to 3 redirects manually, dropping the token as
+      // soon as we leave 02yun.top (mirror is plain HTTP).
+      var hops = 0;
+      while (resp.statusCode >= 300 &&
+          resp.statusCode < 400 &&
+          resp.headers['location'] != null &&
+          hops < 3) {
+        final location = resp.headers['location']!;
+        await resp.stream.drain<void>().catchError((_) {});
+        final next = uri.resolve(location);
+        resp = await _get(
+          client,
+          next,
+          token: next.host == uri.host ? token : null,
+        );
+        uri = next;
+        hops++;
+      }
       if (cancel?.cancelled ?? false) {
         throw PortalException('已取消下载');
       }
@@ -116,17 +199,21 @@ class Updater {
             cancelOnError: true,
           );
       // Wake up immediately when the user cancels, even mid-stall.
-      final cancelWake = cancel;
-      if (cancelWake != null) {
-        final prev = cancelWake._onCancel;
-        cancelWake._onCancel = () {
-          prev?.call();
+      final prevOnCancel = cancel?._onCancel;
+      if (cancel != null) {
+        cancel._onCancel = () {
+          prevOnCancel?.call();
+          unawaited(sub?.cancel() ?? Future<void>.value());
           if (!done.isCompleted) {
             done.completeError(PortalException('已取消下载'));
           }
         };
       }
-      await done.future;
+      try {
+        await done.future;
+      } finally {
+        if (cancel != null) cancel._onCancel = prevOnCancel;
+      }
       if (cancel?.cancelled ?? false) {
         throw PortalException('已取消下载');
       }
@@ -153,10 +240,18 @@ class Updater {
       }
       throw PortalException('下载失败，请检查网络后重新点更新');
     } finally {
-      cancel?._onCancel = null;
       await sub?.cancel();
-      if (clientOverride == null) client.close();
     }
+  }
+
+  static Future<http.StreamedResponse> _get(
+    http.Client client,
+    Uri uri, {
+    String? token,
+  }) {
+    final req = http.Request('GET', uri)..followRedirects = false;
+    if (token != null) req.headers['Authorization'] = 'Bearer $token';
+    return client.send(req).timeout(const Duration(seconds: 30));
   }
 
   static Future<void> _deleteQuietly(File file, IOSink? sink) async {

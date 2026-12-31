@@ -24,6 +24,46 @@ object InterfaceSelection {
     /** Watchdog re-evaluation period while the monitor runs. */
     const val WATCHDOG_MS = 20_000L
 
+    /** Short retry when the watchdog could not take the monitor lock. */
+    const val WATCHDOG_LOCK_RETRY_MS = 1_000L
+
+    /**
+     * Os.if_nametoindex exists only on API 26+ (Android 8.0); minSdk
+     * is 24, and calling it on Android 7 throws NoSuchMethodError
+     * (an Error, not an Exception), which used to skip the java.net
+     * fallback entirely. Gate on the SDK level first.
+     */
+    fun useIfNametoindex(sdkInt: Int): Boolean = sdkInt >= 26
+
+    enum class WatchdogAction {
+        /** Lock held, generation current, listener present: refresh. */
+        RUN,
+
+        /** Lock busy: another refresh is in flight; retry shortly
+         *  instead of killing the watchdog chain. */
+        RETRY_SOON,
+
+        /** Generation superseded or monitor stopped: end the chain. */
+        STOP
+    }
+
+    /**
+     * Decide one watchdog tick. When the lock is busy the generation
+     * cannot be checked safely, so retry soon — the retry re-checks
+     * and stops then if the monitor was restarted meanwhile. The
+     * old code treated lock contention as "dead" and never
+     * rescheduled, silently ending self-heal until the next start.
+     */
+    fun decideWatchdog(
+        lockAcquired: Boolean,
+        generationMatches: Boolean,
+        listenerPresent: Boolean
+    ): WatchdogAction = when {
+        !lockAcquired -> WatchdogAction.RETRY_SOON
+        !generationMatches || !listenerPresent -> WatchdogAction.STOP
+        else -> WatchdogAction.RUN
+    }
+
     data class Candidate(
         val name: String,
         val index: Int,
