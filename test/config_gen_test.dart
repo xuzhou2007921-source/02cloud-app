@@ -326,7 +326,7 @@ void main() {
     expect(cache['store_fakeip'], isTrue);
     final outbounds = (c['outbounds'] as List).cast<Map<String, dynamic>>();
     expect(outbounds[0]['interrupt_exist_connections'], isTrue);
-    expect(outbounds[1]['interrupt_exist_connections'], isTrue);
+    expect(outbounds[1]['interrupt_exist_connections'], isFalse); // 307
   });
 
   test('HTTPS/SVCB DNS rejected, port 53 hijack fallback present', () {

@@ -15,7 +15,13 @@ import 'models.dart';
 /// - [windowsProxy]: no TUN; a `mixed` (HTTP+SOCKS) inbound on
 ///   127.0.0.1 that the app points the WinINET system proxy at. No
 ///   elevation needed; fallback when the user declines UAC.
-enum InboundKind { androidTun, windowsTun, windowsProxy }
+enum InboundKind {
+  /// Temporary no-TUN core for disconnected latency probe (307).
+  latencyProbe,
+  androidTun,
+  windowsTun,
+  windowsProxy,
+}
 
 /// Generates a sing-box configuration JSON from portal nodes.
 ///
@@ -745,7 +751,7 @@ class SingBoxConfig {
     };
 
     return {
-      'log': {'level': 'info', 'timestamp': true, 'output': ?logPath},
+      'log': {'level': 'warn', 'timestamp': true, 'output': ?logPath},
       'dns': {
         'servers': dnsServers,
         'rules': dnsRules,
@@ -753,7 +759,8 @@ class SingBoxConfig {
         'strategy': ipv6 ? 'prefer_ipv4' : 'ipv4_only',
       },
       'inbounds': [
-        if (inbound == InboundKind.windowsProxy)
+        if (inbound == InboundKind.windowsProxy ||
+            inbound == InboundKind.latencyProbe)
           {
             'type': 'mixed',
             'tag': 'mixed-in',
@@ -794,9 +801,10 @@ class SingBoxConfig {
           'tag': autoTag,
           'outbounds': names,
           'url': 'https://www.gstatic.com/generate_204',
-          'interval': '3m',
-          'tolerance': 50,
-          'interrupt_exist_connections': true,
+          'interval': '10m',
+          'tolerance': 120,
+          // 307: switching must not kill in-flight downloads.
+          'interrupt_exist_connections': false,
         },
         for (final group in groups)
           if (!group.isDefaultGroup) groupSelector(group),
@@ -820,7 +828,7 @@ class SingBoxConfig {
           RouteMode.direct => 'direct',
           _ => selectorTag,
         },
-        'auto_detect_interface': true,
+        'auto_detect_interface': inbound != InboundKind.latencyProbe,
         'default_domain_resolver': 'direct-dns',
       },
       'experimental': {
@@ -832,7 +840,10 @@ class SingBoxConfig {
         // rule hot-reloads, so apps holding an old fakeip address
         // still resolve back to a domain instead of dialing a bare
         // fake IP that goes nowhere.
-        'cache_file': {'enabled': true, 'store_fakeip': true},
+        'cache_file': {
+          'enabled': inbound != InboundKind.latencyProbe,
+          'store_fakeip': true,
+        },
       },
     };
   }

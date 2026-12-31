@@ -85,12 +85,23 @@ abstract class ProxyCore {
 
   /// Last start/runtime error, sanitized; null when none.
   Future<String?> lastError();
+
+}
+
+/// Android-only extras (307), kept off [ProxyCore] so Windows and
+/// test fakes implementing ProxyCore do not break.
+abstract interface class CoreExtras {
+  Future<void> refreshState();
+  Future<void> requestNotifications();
+  Future<void> trace(String message);
+  Future<bool> startProbeCore(String config);
+  Future<void> stopProbeCore();
 }
 
 /// Android implementation: talks to Kotlin VpnService + libbox over a
 /// MethodChannel/EventChannel pair (see android/.../MainActivity.kt,
 /// CloudVpnService.kt).
-class AndroidCore implements ProxyCore, InterfaceRefresher {
+class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
   static const _method = MethodChannel('com.portal02.cloud/core');
   static const _events = EventChannel('com.portal02.cloud/core_state');
 
@@ -132,6 +143,7 @@ class AndroidCore implements ProxyCore, InterfaceRefresher {
   @override
   String? get transportLabel => _state == CoreState.running ? 'TUN' : null;
 
+  @override
   Future<void> refreshState() async {
     try {
       final s = await _method.invokeMethod<String>('state');
@@ -155,9 +167,53 @@ class AndroidCore implements ProxyCore, InterfaceRefresher {
   }
 
   /// Returns true when VPN permission is granted (may show system dialog).
+  /// 307: bounded wait — a swallowed consent result must not hang
+  /// the connect forever holding the operation lock.
   @override
-  Future<bool> prepare() async =>
-      await _method.invokeMethod<bool>('prepareVpn') ?? false;
+  Future<bool> prepare() async {
+    try {
+      return await _method
+              .invokeMethod<bool>('prepareVpn')
+              .timeout(const Duration(seconds: 60)) ??
+          false;
+    } on TimeoutException {
+      await trace('prepare timeout after 60s');
+      return false;
+    }
+  }
+
+  @override
+  Future<void> requestNotifications() async {
+    try {
+      await _method.invokeMethod('requestNotifications');
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> trace(String message) async {
+    try {
+      await _method.invokeMethod('trace', {'message': message});
+    } catch (_) {}
+  }
+
+  @override
+  Future<bool> startProbeCore(String config) async {
+    try {
+      return await _method.invokeMethod<bool>('startProbeCore', {
+            'config': config,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> stopProbeCore() async {
+    try {
+      await _method.invokeMethod('stopProbeCore');
+    } catch (_) {}
+  }
 
   @override
   Future<void> start(
@@ -187,21 +243,23 @@ class AndroidCore implements ProxyCore, InterfaceRefresher {
 
   @override
   Future<void> stop() async {
-    if (_state == CoreState.stopped) return;
-    _set(CoreState.stopping);
+    // 307: always send the stop intent (a stale local 'stopped'
+    // used to swallow it while the VPN kept running), and never
+    // fake 'stopped' on timeout — reconcile with native instead.
+    await trace('stop intent sent (local state=$_state)');
+    if (_state != CoreState.stopped) _set(CoreState.stopping);
     final stoppedFuture = _controller.stream
         .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
         .timeout(
-          const Duration(seconds: 6),
-          onTimeout: () => CoreState.stopped,
+          const Duration(seconds: 15),
+          onTimeout: () => _state,
         );
     try {
       await _method.invokeMethod('stop');
       await stoppedFuture;
     } catch (_) {}
-    if (_state != CoreState.stopped) {
-      _set(CoreState.stopped);
-    }
+    await refreshState();
+    await trace('stop finished (native state=$_state)');
   }
 
   @override
@@ -429,19 +487,25 @@ String diagnosticLogSummary(String body) {
     'getInterfaces': 'getInterfaces',
     'rejected': 'interface candidate rejected',
     'no usable': 'no usable',
+    'trace': '[trace]',
   };
   final last = <String, String>{};
+  final traces = <String>[];
   for (final line in body.split('\n')) {
+    if (line.contains('[trace]')) traces.add(line);
     for (final entry in markers.entries) {
       if (line.contains(entry.value)) last[entry.key] = line;
     }
   }
-  if (last.isEmpty) return '';
+  if (last.isEmpty && traces.isEmpty) return '';
   final lines = <String>['（诊断摘要，截断前保留）'];
   for (final key in markers.keys) {
+    if (key == 'trace') continue;
     final line = last[key];
     if (line != null) lines.add(line);
   }
+  // 307: keep the last 40 full-chain trace lines, not just one.
+  lines.addAll(traces.length > 40 ? traces.sublist(traces.length - 40) : traces);
   return lines.join('\n');
 }
 

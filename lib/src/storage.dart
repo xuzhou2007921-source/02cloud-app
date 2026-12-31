@@ -371,4 +371,37 @@ class Storage {
 
   Future<void> saveRoutingRules(RoutingRules rules) async =>
       _prefs?.setString('routing_rules_cache', jsonEncode(rules.toJson()));
+
+  /// Last latency results (307): node name -> {ms, at, ok}.
+  /// Survives disconnect/restart so the node page can show the
+  /// previous result before connecting. No addresses/secrets.
+  Map<String, ({int? ms, int at, bool ok})> get latencyCache {
+    final raw = _prefs?.getString('latency_cache');
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final e in decoded.entries)
+          if (e.value is Map)
+            e.key.toString(): (
+              ms: ((e.value as Map)['ms'] as num?)?.toInt(),
+              at: ((e.value as Map)['at'] as num?)?.toInt() ?? 0,
+              ok: (e.value as Map)['ok'] == true,
+            ),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveLatencyCache(
+    Map<String, ({int? ms, int at, bool ok})> cache,
+  ) async => _prefs?.setString(
+    'latency_cache',
+    jsonEncode({
+      for (final e in cache.entries)
+        e.key: {'ms': e.value.ms, 'at': e.value.at, 'ok': e.value.ok},
+    }),
+  );
 }

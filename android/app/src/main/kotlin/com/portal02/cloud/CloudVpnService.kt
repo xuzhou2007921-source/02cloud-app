@@ -178,6 +178,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        CoreLog.init(this)
+        CoreLog.i("[trace] service onCreate")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -201,8 +203,14 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             ACTION_STOP -> {
                 // Stop takes a new generation, invalidating any start
                 // still queued or in flight (stop wins).
+                CoreLog.i("[trace] ACTION_STOP received")
                 val gen = generation.incrementAndGet()
                 userStopRequested = true
+                // 307: clear restore state FIRST, before the slow
+                // core shutdown, so a kill mid-stop cannot revive
+                // the tunnel on sticky restart / boot.
+                VpnState.clearConfig(this)
+                lastConfigInMemory = null
                 VpnState.set("stopping")
                 Thread(
                     { stopCore(gen, clearConfig = true, stopService = true, reason = "user stop") },
@@ -225,6 +233,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 }
                 val gen = generation.incrementAndGet()
                 userStopRequested = false
+                CoreLog.i("[trace] ACTION_START received gen=$gen")
                 startForegroundWithStatus("02 云正在连接", "正在建立连接…")
                 Thread({ startCore(config, gen) }, "core-start").start()
             }
@@ -291,7 +300,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 CoreLog.i("start superseded before it ran (gen=$gen), skipping")
                 return
             }
-            CoreLog.i("starting core (config ${config.length} bytes)")
+            CoreLog.i("[trace] core starting (config ${config.length} bytes)")
             VpnState.set("starting")
             updateNotification("02 云正在连接", "正在建立连接…")
             ensureSetup(this)
@@ -308,7 +317,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             VpnState.clearError(this)
             VpnState.set("running")
             updateNotification("02 云已连接", "点按打开 02 云")
-            CoreLog.i("core running")
+            CoreLog.i("[trace] core running")
         } catch (e: Exception) {
             CoreLog.e("start core failed", e)
             cleanupServerLocked()
@@ -380,7 +389,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     /** Caller must hold [coreLock]. */
     private fun doStopLocked(clearConfig: Boolean, keepRestoreFlag: Boolean, reason: String) {
-        CoreLog.i("stopping core ($reason)")
+        CoreLog.i("[trace] core stopping ($reason)")
         cleanupServerLocked()
         if (clearConfig) {
             VpnState.clearConfig(this)
@@ -408,7 +417,9 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         commandServer = null
         try {
             tunFd?.close()
-        } catch (_: Exception) {
+            CoreLog.i("[trace] tun fd closed")
+        } catch (e: Exception) {
+            CoreLog.w("[trace] tun fd close failed: ${e.message}")
         }
         tunFd = null
         tunEstablished = false
@@ -750,12 +761,21 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         )
         val pfd = builder.establish()
             ?: throw Exception("VPN 建立失败，请重新允许 VPN 连接后重试")
-        CoreLog.i("tun established")
+        CoreLog.i("[trace] tun established")
         try {
             tunFd?.close()
         } catch (_: Exception) {
         }
-        tunFd = pfd
+        // 307: keep a dup() we can really close on stop. detachFd()
+        // below hands the original fd to the core; closing the
+        // detached ParcelFileDescriptor afterwards was a no-op, so
+        // the system VPN stayed up after disconnect.
+        tunFd = try {
+            pfd.dup()
+        } catch (e: Exception) {
+            CoreLog.w("[trace] tun fd dup failed: ${e.message}")
+            pfd
+        }
         tunEstablished = true
         // Tell the system which physical network carries this VPN so
         // connectivity checks / underlying-network consumers do not
@@ -1110,7 +1130,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val seq = reportSequence.incrementAndGet()
         return try {
             listener.updateDefaultInterface(name, index, expensive, false)
-            CoreLog.i("default interface report #$seq sent: ${name.ifEmpty { "none" }}")
+            CoreLog.i("[trace] default interface report #$seq sent: ${name.ifEmpty { "none" }}")
             true
         } catch (e: Throwable) {
             CoreLog.w("updateDefaultInterface($name) failed: ${e.message}")
@@ -1308,7 +1328,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        CoreLog.i("interface monitor start: begin")
+        CoreLog.i("[trace] interface monitor start: begin")
         val gen = monitorGeneration.incrementAndGet()
         val oldCallbacks: Pair<ConnectivityManager.NetworkCallback?,
             ConnectivityManager.NetworkCallback?>
@@ -1423,14 +1443,14 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 CoreLog.w("interface monitor start superseded; callbacks dropped")
                 return
             }
-            CoreLog.i("interface monitor start: callbacks registered")
+            CoreLog.i("[trace] interface monitor start: callbacks registered")
         } else {
             CoreLog.w("no ConnectivityManager; interface monitor not registered")
         }
         // Always report the current interface once, even if callback
         // registration failed above. No lock held across the core call.
         refreshDefaultInterface("monitor start", force = true)
-        CoreLog.i("interface monitor start: first report done")
+        CoreLog.i("[trace] interface monitor start: first report done")
         val watchdogGen: Long
         interfaceMonitorLock.lock()
         try {

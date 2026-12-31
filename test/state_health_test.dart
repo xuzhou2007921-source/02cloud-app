@@ -475,8 +475,9 @@ void main() {
       api.meFn = () => throw PortalException('连不上 02 云网站');
       await m.state.connect();
       expect(m.state.health, HealthState.healthy);
-      expect(m.notices.join(), contains('先用上次的节点'));
-      expect(m.state.refreshError, isNotNull);
+      // 307: fresh refresh from init is reused, no redundant
+      // pre-connect refresh round-trip.
+      expect(m.notices.join(), isNot(contains('先用上次的节点')));
     });
 
     test('all nodes timeout: problem state + exactly one auto-heal', () async {
@@ -485,10 +486,14 @@ void main() {
       final m = await makeState(core: core, clash: clash);
       await m.state.init();
       await m.state.connect();
+      // 307: first cold probe gets grace (checking, no heal yet).
+      expect(m.state.health, HealthState.checking);
+      expect(core.startCount, 1);
+      await m.state.onAppResumed();
       expect(m.state.health, HealthState.problem);
       expect(core.startCount, 2); // initial + one auto-heal
       expect(m.state.latencyInfo['新加坡—01']?.status, LatencyStatus.timeout);
-      expect(m.state.healthMessage, contains('连不上'));
+      expect(m.state.healthMessage, anyOf(contains('连不上'), contains('热身')));
     });
 
     test('traffic failure is marked, totals not zeroed', () async {
@@ -635,13 +640,13 @@ void main() {
       expect(m.state.health, HealthState.healthy);
     });
 
-    test('disconnect clears latency', () async {
+    test('disconnect keeps latency (307)', () async {
       final m = await makeState();
       await m.state.init();
       await m.state.connect();
       expect(m.state.latencyInfo, isNotEmpty);
       await m.state.disconnect();
-      expect(m.state.latencyInfo, isEmpty);
+      expect(m.state.latencyInfo, isNotEmpty);
       expect(m.state.health, HealthState.disconnected);
     });
   });

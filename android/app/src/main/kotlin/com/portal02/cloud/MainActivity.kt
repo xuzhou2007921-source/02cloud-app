@@ -39,6 +39,8 @@ class MainActivity : FlutterActivity() {
                             val intent = Intent(this, CloudVpnService::class.java)
                                 .setAction(CloudVpnService.ACTION_START)
                                 .putExtra(CloudVpnService.EXTRA_CONFIG, config)
+                            CoreLog.init(this)
+                            CoreLog.i("[trace] start intent sent")
                             ContextCompat.startForegroundService(this, intent)
                             result.success(null)
                         }
@@ -46,6 +48,8 @@ class MainActivity : FlutterActivity() {
                     "stop" -> {
                         val intent = Intent(this, CloudVpnService::class.java)
                             .setAction(CloudVpnService.ACTION_STOP)
+                        CoreLog.init(this)
+                        CoreLog.i("[trace] stop intent received in activity")
                         startService(intent)
                         result.success(null)
                     }
@@ -54,6 +58,30 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "state" -> result.success(VpnState.state)
+                    "requestNotifications" -> {
+                        requestNotificationPermission()
+                        result.success(null)
+                    }
+                    "trace" -> {
+                        CoreLog.init(this)
+                        CoreLog.i("[trace] " + (call.argument<String>("message") ?: ""))
+                        result.success(null)
+                    }
+                    "startProbeCore" -> {
+                        val config = call.argument<String>("config")
+                        if (config.isNullOrEmpty()) {
+                            result.success(false)
+                        } else {
+                            Thread {
+                                val ok = ProbeCore.start(this, config)
+                                runOnUiThread { result.success(ok) }
+                            }.start()
+                        }
+                    }
+                    "stopProbeCore" -> {
+                        Thread { ProbeCore.stop() }.start()
+                        result.success(null)
+                    }
                     "refreshInterface" -> {
                         CloudVpnService.instance
                             ?.refreshDefaultInterfaceFromApp()
@@ -199,15 +227,22 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun prepareVpn(result: MethodChannel.Result) {
-        // NOTE: do not request POST_NOTIFICATIONS at the same time as the
-        // VPN consent dialog — stacking two system dialogs can cancel
-        // the consent result on some OEM ROMs (first-connect failure).
+        // 307: never request POST_NOTIFICATIONS here. Stacking it on
+        // the VPN consent dialog (or firing it right before
+        // startForegroundService) breaks the first connect on some
+        // ROMs; Dart requests it after a successful connect.
+        CoreLog.init(this)
+        CoreLog.i("[trace] prepare start")
         val intent = VpnService.prepare(this)
         if (intent == null) {
-            requestNotificationPermission()
+            CoreLog.i("[trace] prepare already granted")
             result.success(true)
         } else {
+            // Never overwrite a pending result: the earlier caller
+            // would hang forever holding the operation lock.
+            pendingVpnResult?.success(false)
             pendingVpnResult = result
+            CoreLog.i("[trace] prepare consent dialog shown")
             @Suppress("DEPRECATION")
             startActivityForResult(intent, 1001)
         }
@@ -230,7 +265,8 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 1001) {
             val granted = resultCode == Activity.RESULT_OK
-            if (granted) requestNotificationPermission()
+            CoreLog.init(this)
+            CoreLog.i("[trace] prepare consent result granted=$granted")
             pendingVpnResult?.success(granted)
             pendingVpnResult = null
         }

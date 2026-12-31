@@ -17,7 +17,7 @@ const appVersion = '3.0.0';
 /// Build number, matching pubspec's `+306```. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 306;
+const appBuild = 307;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -2105,7 +2105,8 @@ class _HomeTab extends StatelessWidget {
               Text(
                 s.trafficError
                     ? '本次流量读不到（连接可能异常）'
-                    : '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
+                    : '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}'
+                          '\n实时 ↑ ${fmtBytes(s.speedBps.up.round())}/s   ↓ ${fmtBytes(s.speedBps.down.round())}/s',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: s.trafficError ? _amberOf(context) : _muted(context),
@@ -2848,8 +2849,10 @@ class _NodesTab extends StatelessWidget {
           SizedBox(
             height: 48,
             child: OutlinedButton.icon(
-              onPressed: s.connected && !s.testingLatency
-                  ? () => s.refreshLatency()
+              onPressed: !s.testingLatency && s.nodes.isNotEmpty
+                  ? () => s.connected
+                        ? s.refreshLatency()
+                        : s.probeLatencyDisconnected()
                   : null,
               icon: s.testingLatency
                   ? const SizedBox(
@@ -2863,7 +2866,7 @@ class _NodesTab extends StatelessWidget {
                     ? '测速中…'
                     : s.connected
                     ? '重新测速'
-                    : '连接后可测速',
+                    : '测速（不用先连接）',
               ),
               style: OutlinedButton.styleFrom(
                 foregroundColor: _accent,
