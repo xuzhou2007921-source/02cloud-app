@@ -413,6 +413,7 @@ String formatLogExport({
   String? healthMessage,
   String? transportLabel,
   List<String> latencyLines = const [],
+  List<String> groupLines = const [],
   List<String> reconnectLines = const [],
   String? latencyProbeLine,
   String? coreStartedLabel,
@@ -438,6 +439,7 @@ String formatLogExport({
       if (healthMessage != null && healthMessage.isNotEmpty)
         '提示：$healthMessage',
       if (latencyLines.isNotEmpty) '测速：${latencyLines.join('；')}',
+      if (groupLines.isNotEmpty) '策略组：${groupLines.join('；')}',
       if (latencyProbeLine != null && latencyProbeLine.isNotEmpty)
         '最近测速：$latencyProbeLine',
       if (coreStartedLabel != null) '本次连接启动：$coreStartedLabel',
@@ -533,16 +535,20 @@ class ClashApi {
 
   /// Selector state + per-node latency history.
   ///
-  /// [current] is the selector's actual `now` (a node name or the
-  /// auto group tag); [autoNow] is the auto group's actual current
-  /// outbound. The UI must label the current node from these, not
-  /// from whichever latency happens to be smallest (P1-12).
+  /// [current] is the 默认分流 selector's actual `now` (a node name,
+  /// the auto group tag, or 'direct'); [autoNow] is the auto
+  /// group's actual current outbound; [groupNow] maps every
+  /// selector tag (默认分流 under its 'proxy' tag, other strategy
+  /// groups under their name) to its actual `now`. The UI must
+  /// label the current node from these, not from whichever latency
+  /// happens to be smallest (P1-12).
   /// [latencyAt] carries each history entry's timestamp when the
   /// core reports one, so stale values can be marked as such.
   Future<
     ({
       String? current,
       String? autoNow,
+      Map<String, String> groupNow,
       Map<String, int?> latency,
       Map<String, DateTime?> latencyAt,
     })
@@ -560,16 +566,19 @@ class ClashApi {
         : const <String, dynamic>{};
     String? current;
     String? autoNow;
+    final groupNow = <String, String>{};
     final latency = <String, int?>{};
     final latencyAt = <String, DateTime?>{};
     proxies.forEach((name, raw) {
       if (raw is! Map) return;
       final p = raw.cast<String, dynamic>();
+      final now = p['now'] is String ? p['now'] as String : null;
+      if (now != null && now.isNotEmpty) groupNow[name] = now;
       if (name == SingBoxConfig.selectorTag) {
-        current = p['now'] is String ? p['now'] as String : null;
+        current = now;
       }
       if (name == SingBoxConfig.autoTag) {
-        autoNow = p['now'] is String ? p['now'] as String : null;
+        autoNow = now;
       }
       final history = p['history'] is List ? p['history'] as List : const [];
       if (history.isNotEmpty && history.last is Map) {
@@ -583,21 +592,29 @@ class ClashApi {
     return (
       current: current,
       autoNow: autoNow,
+      groupNow: groupNow,
       latency: latency,
       latencyAt: latencyAt,
     );
   }
 
-  Future<void> select(String name) async {
+  /// Point one selector at [name] ('auto', 'direct', or a node
+  /// name) without restarting the core. [tag] is the selector's
+  /// outbound tag: 'proxy' for 默认分流 (the default, keeping the
+  /// historical node-picker call shape), the group name otherwise.
+  Future<void> select(
+    String name, {
+    String tag = SingBoxConfig.selectorTag,
+  }) async {
     final r = await _client
         .put(
-          _uri('/proxies/${Uri.encodeComponent(SingBoxConfig.selectorTag)}'),
+          _uri('/proxies/${Uri.encodeComponent(tag)}'),
           headers: _headers,
           body: jsonEncode({'name': name}),
         )
         .timeout(const Duration(seconds: 5));
     if (r.statusCode != 204 && r.statusCode != 200) {
-      throw CoreException('切换节点失败');
+      throw CoreException('切换失败');
     }
   }
 

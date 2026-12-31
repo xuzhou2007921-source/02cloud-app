@@ -128,6 +128,13 @@ class ClientUpdate {
   final String sha256;
   final int size;
 
+  /// Build number of this release (the `+N` in pubspec), when the
+  /// server reports it. Same-version re-releases bump only the
+  /// build, so update detection compares it when [version] ties.
+  /// Null on older servers that do not send `build_code` — detection
+  /// then falls back to comparing [version] alone.
+  final int? buildCode;
+
   /// Lowest app version still allowed to run; '' = no forced update.
   final String minVersion;
 
@@ -138,18 +145,46 @@ class ClientUpdate {
     required this.downloadPath,
     this.sha256 = '',
     this.size = 0,
+    this.buildCode,
     this.minVersion = '',
     this.releaseNotes = '',
   });
+
+  static int? _parseBuildCode(Object? raw) {
+    final value = switch (raw) {
+      num n => n.toInt(),
+      String s => int.tryParse(s.trim()),
+      _ => null,
+    };
+    return value != null && value > 0 ? value : null;
+  }
 
   factory ClientUpdate.fromJson(Map<String, dynamic> j) => ClientUpdate(
     version: (j['version'] ?? '') as String,
     downloadPath: (j['download_path'] ?? '') as String,
     sha256: ((j['sha256'] ?? '') as String).toLowerCase(),
     size: (j['size'] as num?)?.toInt() ?? 0,
+    buildCode: _parseBuildCode(j['build_code']),
     minVersion: (j['min_version'] ?? '') as String,
     releaseNotes: (j['release_notes'] ?? '') as String,
   );
+
+  /// True when this release is newer than the running app: a higher
+  /// [version], or the same version with a higher build number.
+  /// Without a server-reported [buildCode] only [version] counts,
+  /// so an older server can never trigger a same-version prompt.
+  bool isNewerThan(String currentVersion, int currentBuild) {
+    final byVersion = compareVersions(version, currentVersion);
+    if (byVersion != 0) return byVersion > 0;
+    final code = buildCode;
+    return code != null && code > currentBuild;
+  }
+
+  /// Identity used for the user's 暂不更新 choice. Includes the
+  /// build so dismissing one same-version re-release does not
+  /// silence the next one; plain version when no build is reported
+  /// (matching what older app versions stored).
+  String get dismissKey => buildCode == null ? version : '$version+$buildCode';
 
   /// True when [current] is below the server-set minimum version and
   /// the user must update before continuing.
@@ -163,18 +198,215 @@ class ClientUpdate {
       sha256.length == 64;
 }
 
-/// Server-delivered display config (/api/client/me client_config):
-/// support contact, announcement and hint texts that can change
-/// without shipping a new build. Every field has a built-in fallback
-/// so older servers (or a missing block) still work.
-/// Server-delivered routing domain suffix lists (/api/client/me
-/// client_config.routing). Every domain is defensively sanitized so
-/// malformed server data can never break sing-box config generation,
-/// and [mandatoryDirectDomains] ('02yun.top') is always kept in
-/// [directDomains] and never allowed in [proxyDomains].
+/// One strategy group （策略组）: a named category of sites (domain
+/// suffixes and/or IP ranges) the user can point at 自动测速， a
+/// specific node, or 直连， independently of other categories.
+///
+/// Delivered by the server in client_config.routing.groups; when the
+/// server does not deliver groups (older server, parse failure) the
+/// built-in [RoutingRules.builtinGroups] apply instead, so the
+/// feature works either way and the UI renders whatever list is in
+/// effect — group names are never hard-coded in the UI.
+///
+/// [defaultSelection] is what the group uses until the user picks
+/// something: 'auto' （自动测速） or 'direct' （直连）. A user selection
+/// is 'auto', 'direct', or a node name.
+class StrategyGroup {
+  /// The catch-all group: everything not classified elsewhere.
+  /// Its sing-box selector keeps the historical tag 'proxy' (see
+  /// SingBoxConfig.selectorTag) so health checks, latency probing
+  /// and the existing node picker keep working unchanged; every
+  /// other group's selector tag is its [name].
+  static const String defaultGroupName = '默认分流';
+  static const String autoSelection = 'auto';
+  static const String directSelection = 'direct';
+
+  final String name;
+  final String defaultSelection;
+  final List<String> domains;
+  final List<String> cidrs;
+
+  const StrategyGroup({
+    required this.name,
+    required this.defaultSelection,
+    this.domains = const [],
+    this.cidrs = const [],
+  });
+
+  bool get isDefaultGroup => name == defaultGroupName;
+
+  /// sing-box outbound tag of this group's selector.
+  String get tag => isDefaultGroup ? 'proxy' : name;
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'default': defaultSelection,
+    'domains': domains,
+    'cidrs': cidrs,
+  };
+
+  /// Content equality for change detection. Domain/CIDR order
+  /// inside a group does not affect routing, so it is ignored;
+  /// group order in the list does matter (first matching group
+  /// wins) and is compared by the caller.
+  bool sameAs(StrategyGroup other) {
+    bool sameSet(List<String> a, List<String> b) =>
+        a.length == b.length && a.toSet().containsAll(b);
+    return name == other.name &&
+        defaultSelection == other.defaultSelection &&
+        sameSet(domains, other.domains) &&
+        sameSet(cidrs, other.cidrs);
+  }
+}
+
+/// Server-delivered routing config (/api/client/me
+/// client_config.routing): manual direct/proxy domain suffix lists
+/// plus strategy [groups]. Every domain/CIDR is defensively
+/// sanitized so malformed server data can never break sing-box
+/// config generation, [mandatoryDirectDomains] ('02yun.top') is
+/// always kept in [directDomains] and never allowed in
+/// [proxyDomains] or any group, and a malformed group is dropped
+/// on its own without taking the rest down.
 class RoutingRules {
   static const List<String> mandatoryDirectDomains = ['02yun.top'];
   static const int maxDomainsPerList = 200;
+  static const int maxGroups = 32;
+  static const int maxDomainsPerGroup = 500;
+  static const int maxCidrsPerGroup = 200;
+
+  /// Selector/outbound tags a group name must never collide with.
+  static const Set<String> _reservedGroupNames = {
+    'auto',
+    'direct',
+    'block',
+    'proxy',
+  };
+
+  /// Built-in groups used when the server delivers none. Order is
+  /// classification priority: 人工智能 before 谷歌服务 so overlapping
+  /// suffixes (gemini.google.com) land in 人工智能. 大陆抖音 and
+  /// 苹果服务 default to 直连， the rest to 自动测速.
+  static const List<StrategyGroup> builtinGroups = [
+    StrategyGroup(
+      name: StrategyGroup.defaultGroupName,
+      defaultSelection: StrategyGroup.autoSelection,
+    ),
+    StrategyGroup(
+      name: '人工智能',
+      defaultSelection: StrategyGroup.autoSelection,
+      domains: [
+        'openai.com',
+        'chatgpt.com',
+        'oaistatic.com',
+        'oaiusercontent.com',
+        'claude.ai',
+        'anthropic.com',
+        'gemini.google.com',
+        'perplexity.ai',
+        'x.ai',
+        'grok.com',
+        'huggingface.co',
+        'replicate.com',
+        'midjourney.com',
+        'stability.ai',
+        'character.ai',
+        'poe.com',
+        'cursor.com',
+        'copilot.microsoft.com',
+      ],
+    ),
+    StrategyGroup(
+      name: '谷歌服务',
+      defaultSelection: StrategyGroup.autoSelection,
+      domains: [
+        'google.com',
+        'googleapis.com',
+        'gstatic.com',
+        'googleusercontent.com',
+        'youtube.com',
+        'youtu.be',
+        'ytimg.com',
+        'googlevideo.com',
+        'gmail.com',
+        'googlemail.com',
+        'ggpht.com',
+        'google-analytics.com',
+        'googletagmanager.com',
+        'android.com',
+      ],
+    ),
+    StrategyGroup(
+      name: '电报消息',
+      defaultSelection: StrategyGroup.autoSelection,
+      domains: [
+        'telegram.org',
+        't.me',
+        'telegram.me',
+        'telegra.ph',
+        'telegram.dog',
+        'tdesktop.com',
+      ],
+      // Telegram's published IP ranges: the apps connect to these
+      // directly, often without a domain to classify by.
+      cidrs: [
+        '91.108.4.0/22',
+        '91.108.8.0/22',
+        '91.108.12.0/22',
+        '91.108.16.0/22',
+        '91.108.20.0/22',
+        '91.108.56.0/22',
+        '91.108.58.0/23',
+        '149.154.160.0/20',
+        '185.76.151.0/24',
+        '2001:67c:4e8:0:0:0:0:0/48',
+        '2001:b28:f23c:0:0:0:0:0/47',
+        '2001:b28:f23d:0:0:0:0:0/48',
+        '2001:b28:f23e:0:0:0:0:0/47',
+        '2001:b28:f23f:0:0:0:0:0/48',
+      ],
+    ),
+    StrategyGroup(
+      name: '海外抖音',
+      defaultSelection: StrategyGroup.autoSelection,
+      domains: [
+        'tiktok.com',
+        'tiktokv.com',
+        'tiktokcdn.com',
+        'tiktokcdn-us.com',
+        'musical.ly',
+        'byteoversea.com',
+        'capcut.com',
+      ],
+    ),
+    StrategyGroup(
+      name: '大陆抖音',
+      defaultSelection: StrategyGroup.directSelection,
+      domains: [
+        'douyin.com',
+        'douyinpic.com',
+        'douyinvod.com',
+        'douyinstatic.com',
+        'iesdouyin.com',
+        'amemv.com',
+        'snssdk.com',
+      ],
+    ),
+    StrategyGroup(
+      name: '苹果服务',
+      defaultSelection: StrategyGroup.directSelection,
+      domains: [
+        'apple.com',
+        'icloud.com',
+        'icloud-content.com',
+        'apple-cloudkit.com',
+        'mzstatic.com',
+        'apple-dns.net',
+        'itunes.com',
+        'aaplimg.com',
+        'cdn-apple.com',
+      ],
+    ),
+  ];
 
   static final RegExp _domainRe = RegExp(
     r'^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$',
@@ -183,18 +415,26 @@ class RoutingRules {
 
   final List<String> directDomains;
   final List<String> proxyDomains;
+  final List<StrategyGroup> groups;
   final int rulesVersion;
 
   const RoutingRules._({
     required this.directDomains,
     required this.proxyDomains,
+    required this.groups,
     required this.rulesVersion,
   });
 
   factory RoutingRules.defaults() => const RoutingRules._(
     directDomains: mandatoryDirectDomains,
     proxyDomains: [],
+    groups: builtinGroups,
     rulesVersion: 0,
+  );
+
+  StrategyGroup get defaultGroup => groups.firstWhere(
+    (g) => g.isDefaultGroup,
+    orElse: () => builtinGroups.first,
   );
 
   static bool isValidDomain(String raw) {
@@ -230,9 +470,218 @@ class RoutingRules {
     return out;
   }
 
+  /// Validate one CIDR and return it normalized to its network
+  /// address (host bits masked off), or null when malformed.
+  /// Accepts IPv4 and IPv6 prefixes; a bare address without `/N`
+  /// is not a range and is rejected.
+  static String? normalizeCidr(String raw) {
+    final s = raw.trim().toLowerCase();
+    final slash = s.lastIndexOf('/');
+    if (slash <= 0 || slash == s.length - 1) return null;
+    final addr = s.substring(0, slash);
+    final prefixText = s.substring(slash + 1);
+    if (!RegExp(r'^[0-9]+$').hasMatch(prefixText)) return null;
+    final prefix = int.tryParse(prefixText);
+    if (prefix == null) return null;
+    if (!addr.contains(':')) {
+      if (prefix > 32) return null;
+      final octets = _parseIpv4(addr);
+      if (octets == null) return null;
+      var value = 0;
+      for (final o in octets) {
+        value = (value << 8) | o;
+      }
+      final masked = prefix == 0
+          ? 0
+          : value & (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF;
+      final parts = [
+        (masked >> 24) & 0xFF,
+        (masked >> 16) & 0xFF,
+        (masked >> 8) & 0xFF,
+        masked & 0xFF,
+      ];
+      return '${parts.join('.')}/$prefix';
+    }
+    if (prefix > 128) return null;
+    final groups = _parseIpv6(addr);
+    if (groups == null) return null;
+    var value = BigInt.zero;
+    for (final g in groups) {
+      value = (value << 16) | BigInt.from(g);
+    }
+    final hostBits = 128 - prefix;
+    final masked = hostBits == 0 ? value : (value >> hostBits) << hostBits;
+    final parts = [
+      for (var i = 7; i >= 0; i--)
+        ((masked >> (16 * i)) & BigInt.from(0xFFFF)).toInt(),
+    ];
+    return '${parts.map((g) => g.toRadixString(16)).join(':')}/$prefix';
+  }
+
+  static bool isValidCidr(String raw) => normalizeCidr(raw) != null;
+
+  static List<int>? _parseIpv4(String s) {
+    final pieces = s.split('.');
+    if (pieces.length != 4) return null;
+    final out = <int>[];
+    for (final piece in pieces) {
+      // No leading zeros: sing-box (Go netip) rejects them, so a
+      // range written that way could never be used as delivered.
+      if (!RegExp(r'^(0|[1-9][0-9]*)$').hasMatch(piece)) return null;
+      final value = int.tryParse(piece);
+      if (value == null || value > 255) return null;
+      out.add(value);
+    }
+    return out;
+  }
+
+  /// Parse an IPv6 literal into its 8 groups, or null when
+  /// malformed. Handles `::` compression and an embedded IPv4 tail.
+  static List<int>? _parseIpv6(String s) {
+    if (s.contains('%') || s.contains('[') || s.contains(']')) return null;
+    final halves = s.split('::');
+    if (halves.length > 2) return null;
+    List<int>? side(String part) {
+      if (part.isEmpty) return const [];
+      final pieces = part.split(':');
+      final out = <int>[];
+      for (var i = 0; i < pieces.length; i++) {
+        final piece = pieces[i];
+        if (piece.contains('.')) {
+          if (i != pieces.length - 1) return null;
+          final octets = _parseIpv4(piece);
+          if (octets == null) return null;
+          out.add((octets[0] << 8) | octets[1]);
+          out.add((octets[2] << 8) | octets[3]);
+        } else {
+          if (piece.isEmpty ||
+              piece.length > 4 ||
+              !RegExp(r'^[0-9a-f]+$').hasMatch(piece)) {
+            return null;
+          }
+          out.add(int.parse(piece, radix: 16));
+        }
+      }
+      return out;
+    }
+
+    final head = side(halves[0]);
+    if (head == null) return null;
+    if (halves.length == 1) return head.length == 8 ? head : null;
+    final tail = side(halves[1]);
+    if (tail == null) return null;
+    // '::' must stand for at least one all-zero group.
+    if (head.length + tail.length >= 8) return null;
+    return [
+      ...head,
+      ...List<int>.filled(8 - head.length - tail.length, 0),
+      ...tail,
+    ];
+  }
+
+  static List<String> _sanitizeCidrs(Iterable<dynamic> raw) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in raw) {
+      if (item is! String) continue;
+      final cidr = normalizeCidr(item);
+      if (cidr == null) continue;
+      if (seen.add(cidr)) {
+        out.add(cidr);
+        if (out.length >= maxCidrsPerGroup) break;
+      }
+    }
+    return out;
+  }
+
+  /// Validate delivered groups one by one: a bad group (empty or
+  /// duplicate or reserved name, a default that is not auto/direct,
+  /// nothing left to classify after filtering) is dropped on its
+  /// own; the rest still apply. No usable groups at all — missing,
+  /// not a list, or every group bad — falls back to [builtinGroups].
+  /// The catch-all 默认分流 group is always present (inserted when
+  /// the server omits it) and never carries domains/CIDRs.
+  static List<StrategyGroup> _sanitizeGroups(List<StrategyGroup>? raw) {
+    if (raw == null || raw.isEmpty) return builtinGroups;
+    final seen = <String>{};
+    final out = <StrategyGroup>[];
+    for (final group in raw) {
+      final name = group.name.trim();
+      if (name.isEmpty || name.length > 32) continue;
+      if (name.contains(RegExp(r'[\x00-\x1f\x7f]'))) continue;
+      if (_reservedGroupNames.contains(name)) continue;
+      if (seen.contains(name)) continue;
+      final fallback = group.defaultSelection.trim().toLowerCase();
+      if (fallback != StrategyGroup.autoSelection &&
+          fallback != StrategyGroup.directSelection) {
+        continue;
+      }
+      if (name == StrategyGroup.defaultGroupName) {
+        seen.add(name);
+        out.add(StrategyGroup(name: name, defaultSelection: fallback));
+        continue;
+      }
+      final domains = _sanitizeList(
+        group.domains,
+        max: maxDomainsPerGroup,
+      ).where((d) => !mandatoryDirectDomains.contains(d)).toList();
+      final cidrs = _sanitizeCidrs(group.cidrs);
+      if (domains.isEmpty && cidrs.isEmpty) continue;
+      seen.add(name);
+      out.add(
+        StrategyGroup(
+          name: name,
+          defaultSelection: fallback,
+          domains: List<String>.unmodifiable(domains),
+          cidrs: List<String>.unmodifiable(cidrs),
+        ),
+      );
+      if (out.length >= maxGroups) break;
+    }
+    if (out.isEmpty) return builtinGroups;
+    if (!out.any((g) => g.isDefaultGroup)) {
+      out.insert(0, builtinGroups.first);
+    }
+    return List<StrategyGroup>.unmodifiable(out);
+  }
+
+  /// Parse the raw `groups` value from the server. Returns null
+  /// when it is not a list at all; entries that are not objects or
+  /// whose fields have the wrong shape are skipped here and any
+  /// remaining problems are filtered by [_sanitizeGroups].
+  static List<StrategyGroup>? _parseGroups(Object? raw) {
+    if (raw is! List) return null;
+    final out = <StrategyGroup>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final j = entry.cast<String, dynamic>();
+      final name = j['name'];
+      final fallback = j['default'];
+      final domains = j['domains'];
+      final cidrs = j['cidrs'];
+      if (name is! String || fallback is! String) continue;
+      if (domains != null && domains is! List) continue;
+      if (cidrs != null && cidrs is! List) continue;
+      List<String> strings(Object? value) => [
+        for (final e in (value as List? ?? const []))
+          if (e is String) e,
+      ];
+      out.add(
+        StrategyGroup(
+          name: name,
+          defaultSelection: fallback,
+          domains: strings(domains),
+          cidrs: strings(cidrs),
+        ),
+      );
+    }
+    return out;
+  }
+
   factory RoutingRules.sanitized({
     Iterable<dynamic> directDomains = const [],
     Iterable<dynamic> proxyDomains = const [],
+    List<StrategyGroup>? groups,
     int rulesVersion = 0,
   }) {
     final direct = _sanitizeList(directDomains);
@@ -252,6 +701,7 @@ class RoutingRules {
     return RoutingRules._(
       directDomains: List<String>.unmodifiable(cappedDirect),
       proxyDomains: List<String>.unmodifiable(proxy),
+      groups: _sanitizeGroups(groups),
       rulesVersion: rulesVersion < 0 ? 0 : rulesVersion,
     );
   }
@@ -265,13 +715,15 @@ class RoutingRules {
     // Both lists must be present. A missing field means "not
     // delivered" (keep the cached rules), never "clear that list" —
     // otherwise a partial/older server response silently wipes the
-    // delivered domains.
+    // delivered domains. Groups are the opposite: optional, and
+    // absent/invalid simply means the built-in groups apply.
     if (rawDirect is! List || rawProxy is! List) {
       return null;
     }
     return RoutingRules.sanitized(
       directDomains: rawDirect,
       proxyDomains: rawProxy,
+      groups: _parseGroups(j['groups']),
       rulesVersion: (rawVer as num?)?.toInt() ?? 0,
     );
   }
@@ -279,6 +731,7 @@ class RoutingRules {
   Map<String, dynamic> toJson() => {
     'direct_domains': directDomains,
     'proxy_domains': proxyDomains,
+    'groups': [for (final g in groups) g.toJson()],
     'rules_version': rulesVersion,
   };
 
@@ -292,14 +745,32 @@ class RoutingRules {
         sameSet(proxyDomains, other.proxyDomains);
   }
 
+  /// Group content equality, order included: group order is
+  /// classification priority (人工智能 before 谷歌服务 for
+  /// overlapping suffixes), so a reorder is a real change.
+  bool sameGroupsAs(RoutingRules other) {
+    if (groups.length != other.groups.length) return false;
+    for (var i = 0; i < groups.length; i++) {
+      if (!groups[i].sameAs(other.groups[i])) return false;
+    }
+    return true;
+  }
+
   /// True when [incoming] represents a newer or modified server rule set.
   ///
-  /// Versions are monotonic: a lower incoming version is stale (an
-  /// out-of-order response) and never applied — a server rollback
-  /// must bump the version. At equal version (including both 0,
-  /// when the server does not version its lists) a domain change
-  /// still applies.
+  /// Groups are judged by content alone, never by version: the
+  /// server started delivering `groups` without bumping
+  /// rules_version, so a same-version response that only adds or
+  /// changes groups must still apply (and hot-reload a live
+  /// tunnel) instead of waiting for an unrelated rule edit.
+  ///
+  /// The manual lists keep the monotonic-version guard: a lower
+  /// incoming version is stale (an out-of-order response) and its
+  /// lists are never applied — a server rollback must bump the
+  /// version. At equal version (including both 0, when the server
+  /// does not version its lists) a domain change still applies.
   bool shouldApplyUpdate(RoutingRules incoming) {
+    if (!sameGroupsAs(incoming)) return true;
     if (incoming.rulesVersion < rulesVersion) return false;
     if (incoming.rulesVersion > rulesVersion) return true;
     return !sameDomainsAs(incoming);

@@ -116,7 +116,7 @@ void main() {
     );
   });
 
-  test('windows variants keep selector/urltest/direct/block outbounds', () {
+  test('windows variants keep group selectors/urltest/direct/block', () {
     for (final kind in [InboundKind.windowsTun, InboundKind.windowsProxy]) {
       final c = SingBoxConfig.build(
         nodes: nodes,
@@ -127,7 +127,20 @@ void main() {
       final tags = (c['outbounds'] as List)
           .map((o) => (o as Map)['tag'])
           .toList();
-      expect(tags, ['proxy', 'auto', '新加坡—01', '新加坡—02', 'direct', 'block']);
+      expect(tags, [
+        'proxy',
+        'auto',
+        '人工智能',
+        '谷歌服务',
+        '电报消息',
+        '海外抖音',
+        '大陆抖音',
+        '苹果服务',
+        '新加坡—01',
+        '新加坡—02',
+        'direct',
+        'block',
+      ]);
     }
   });
 }

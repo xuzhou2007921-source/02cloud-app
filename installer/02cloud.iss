@@ -1,11 +1,11 @@
 ; 02 云 Windows installer (Inno Setup 6).
 ; Per-user install (no admin needed to install; TUN elevation is asked
 ; at connect time via UAC). Built in CI:
-;   ISCC /DMyAppVersion=2.0.7 /DSourceDir=<Release dir> installer\02cloud.iss
+;   ISCC /DMyAppVersion=3.0.0 /DSourceDir=<Release dir> installer\02cloud.iss
 ; Output: installer\Output\02Cloud-<version>-windows-amd64-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.8"
+  #define MyAppVersion "3.0.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\windows\x64\runner\Release"

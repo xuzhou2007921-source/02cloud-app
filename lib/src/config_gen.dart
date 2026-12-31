@@ -25,8 +25,13 @@ enum InboundKind { androidTun, windowsTun, windowsProxy }
 /// Layout:
 /// - TUN inbound (platform layer supplies the fd on Android via
 ///   VpnService; on Windows sing-box creates the wintun adapter itself).
-/// - Outbounds: selector "proxy" (default urltest "auto"), one outbound
-///   per node, direct, block.
+/// - Outbounds: one selector per strategy group （默认分流 keeps the
+///   historical tag "proxy", other groups use their name as tag;
+///   members auto + each node + direct, default = the user's saved
+///   choice for that group or the group's own default), a single
+///   shared urltest "auto", one outbound per node, direct, block.
+///   Selectors exist in every mode so a choice can be switched live
+///   at any time; classification rules only apply in rule mode.
 /// - DNS: remote DoH through proxy, direct resolver for CN/direct,
 ///   fakeip for A/AAAA in rule/global modes; hijack-dns route action so
 ///   app DNS cannot leak around the tunnel. HTTPS/SVCB queries are
@@ -45,11 +50,24 @@ enum InboundKind { androidTun, windowsTun, windowsProxy }
 ///   naming the node and the reason, never the credential — instead
 ///   of making sing-box refuse the whole config and every node with
 ///   it. Only when no valid node remains does build() throw.
-/// - Rule mode: private + geoip-cn/geosite-cn -> direct, rest -> proxy.
-///   Global: everything -> proxy. Direct: everything -> direct.
-///   Server-delivered direct domains only apply in rule mode; global
-///   and direct modes keep just the mandatory 02yun.top so a bad
-///   delivered list can never break global mode diagnostics.
+/// - Rule mode: private + 02yun.top direct first, then the manual
+///   direct/proxy domain lists, then strategy-group classification
+///   (domain_suffix / ip_cidr per group, in delivered group order —
+///   人工智能 before 谷歌服务 so gemini.google.com lands in 人工智能）,
+///   then geoip-cn/geosite-cn direct, final = 默认分流 selector.
+///   Global: everything -> 默认分流. Direct: everything -> direct.
+///   Server-delivered direct domains and group classification only
+///   apply in rule mode; global and direct modes keep just the
+///   mandatory 02yun.top so a bad delivered list can never break
+///   global mode diagnostics.
+/// - Group DNS follows the group's effective selection in rule
+///   mode: a group pointing at 直连 resolves via direct DNS (real
+///   answers, so domestic CDN localization for 大陆抖音/苹果服务
+///   keeps working and its QUIC stays untouched); a group pointing
+///   at a node resolves A/AAAA to fakeip like the manual proxy list,
+///   so classification matches the preserved domain even without
+///   SNI sniffing. QUIC to a proxied group is rejected before its
+///   classification rule, same intent as the final QUIC reject.
 /// - QUIC (UDP 443) that would go through the proxy is rejected in
 ///   rule/global modes so Chrome/Play fall back to TCP quickly
 ///   instead of nesting QUIC inside Hysteria2; direct/CN/private
@@ -209,13 +227,21 @@ class SingBoxConfig {
   /// case-sensitive) so a merely untidy delivery still connects —
   /// or a short reason code when the node must be dropped. Reasons
   /// never contain the credential or other parameter values.
-  static ({PortalNode? node, String? reason}) _validateNode(PortalNode n) {
+  static ({PortalNode? node, String? reason}) _validateNode(
+    PortalNode n, {
+    Set<String> extraReservedTags = const {},
+  }) {
     ({PortalNode? node, String? reason}) drop(String reason) =>
         (node: null, reason: reason);
 
+    // Group selector tags are reserved too: a node named like a
+    // group （人工智能…) would duplicate the selector's tag and
+    // make sing-box refuse the whole config.
     const reservedTags = {selectorTag, autoTag, 'direct', 'block'};
     if (n.name.trim().isEmpty) return drop('empty name');
-    if (reservedTags.contains(n.name)) return drop('reserved name');
+    if (reservedTags.contains(n.name) || extraReservedTags.contains(n.name)) {
+      return drop('reserved name');
+    }
     final protocol = n.protocol.trim().toLowerCase();
     if (protocol != 'hysteria2' && protocol != 'vless') {
       return drop('unknown protocol');
@@ -380,6 +406,12 @@ class SingBoxConfig {
   /// so existing Android output is unchanged.
   /// [mixedPort] — listen port for [InboundKind.windowsProxy].
   /// [clashPort] — Clash API port (Windows probes for a free one).
+  /// [routing] — server-delivered manual lists + strategy groups;
+  /// null uses [RoutingRules.defaults] (built-in groups).
+  /// [groupSelections] — the user's saved choice per group name
+  /// ('auto' | 'direct' | node name). A choice naming a node that
+  /// is not in the valid node list falls back to the group's own
+  /// default instead of pointing the selector at a missing outbound.
   /// [onNodeDropped] — called with the node name and a short reason
   /// for every delivered node dropped as invalid (also logged via
   /// debugPrint); lets the caller surface "a node was unusable"
@@ -397,8 +429,15 @@ class SingBoxConfig {
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
     RoutingRules? routing,
+    Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
   }) {
+    final effectiveRouting = routing ?? RoutingRules.defaults();
+    final groups = effectiveRouting.groups;
+    final groupTags = {
+      for (final g in groups)
+        if (!g.isDefaultGroup) g.name,
+    };
     // Validate node by node and drop only the bad ones (duplicate/
     // reserved tag, malformed host, bad port, unknown protocol,
     // parameters sing-box would reject, ...) instead of letting one
@@ -408,7 +447,7 @@ class SingBoxConfig {
     final seenNames = <String>{};
     final validNodes = <PortalNode>[];
     for (final delivered in nodes) {
-      final checked = _validateNode(delivered);
+      final checked = _validateNode(delivered, extraReservedTags: groupTags);
       final node = checked.node;
       if (node == null) {
         _logDroppedNode(delivered.name, checked.reason!, onNodeDropped);
@@ -423,7 +462,6 @@ class SingBoxConfig {
     if (validNodes.isEmpty) {
       throw ArgumentError('no nodes');
     }
-    final effectiveRouting = routing ?? RoutingRules.defaults();
     // Delivered direct domains only apply in rule mode. Global mode
     // must stay a reliable diagnostic ("everything via proxy except
     // our own website"), and direct mode sends everything direct
@@ -437,6 +475,105 @@ class SingBoxConfig {
     // Downloading remote rule-sets through the proxy during core start
     // can stall/fail first connect, so never do that implicitly.
     final hasRuleSets = mode == RouteMode.rule && ruleSetDir != null;
+
+    // The selection a group actually runs with: the user's saved
+    // choice when it still names a real member (auto / direct / a
+    // surviving node), otherwise the group's own default.
+    String selectionFor(StrategyGroup group) {
+      final chosen = groupSelections[group.name];
+      if (chosen == StrategyGroup.autoSelection ||
+          chosen == StrategyGroup.directSelection ||
+          (chosen != null && names.contains(chosen))) {
+        return chosen!;
+      }
+      return group.defaultSelection;
+    }
+
+    // Group DNS rules (rule mode only, in delivered group order so
+    // an overlapping suffix resolves by the first matching group —
+    // gemini.google.com via 人工智能， not 谷歌服务）. A group pointing
+    // at 直连 gets the direct-DNS evaluate/respond/backup trio (real
+    // answers, domestic CDN localization, QUIC untouched); a group
+    // pointing at a node gets fakeip for A/AAAA plus remote for the
+    // rest, exactly like the manual proxy list, so route
+    // classification matches the preserved domain.
+    final groupDnsRules = <Map<String, dynamic>>[];
+    if (mode == RouteMode.rule) {
+      for (var i = 0; i < groups.length; i++) {
+        final group = groups[i];
+        if (group.isDefaultGroup || group.domains.isEmpty) continue;
+        if (selectionFor(group) == StrategyGroup.directSelection) {
+          final tag = 'group-direct-$i-primary';
+          groupDnsRules.addAll([
+            {
+              'domain_suffix': group.domains,
+              'action': 'evaluate',
+              'server': 'direct-dns',
+              'tag': tag,
+              'timeout': '3s',
+            },
+            {
+              'domain_suffix': group.domains,
+              'match_response': tag,
+              'response_rcode': 'NOERROR',
+              'action': 'respond',
+            },
+            {'domain_suffix': group.domains, 'server': 'direct-dns-backup'},
+          ]);
+        } else {
+          groupDnsRules.addAll([
+            {
+              'domain_suffix': group.domains,
+              'query_type': ['A', 'AAAA'],
+              'server': 'fakeip',
+            },
+            {'domain_suffix': group.domains, 'server': 'remote'},
+          ]);
+        }
+      }
+    }
+
+    // Group classification route rules (rule mode only, delivered
+    // group order). QUIC to a group that would go through a node is
+    // rejected just before its classification rule so browsers fall
+    // back to TCP instead of nesting QUIC inside the node — the
+    // same intent as the trailing generic QUIC reject, which the
+    // classification rule would otherwise shadow. A group pointing
+    // at 直连 keeps its QUIC, like CN/private traffic.
+    final groupRouteRules = <Map<String, dynamic>>[];
+    if (mode == RouteMode.rule) {
+      for (final group in groups) {
+        if (group.isDefaultGroup) continue;
+        final proxied = selectionFor(group) != StrategyGroup.directSelection;
+        if (proxied && group.domains.isNotEmpty) {
+          groupRouteRules.add({
+            'domain_suffix': group.domains,
+            'network': 'udp',
+            'port': 443,
+            'action': 'reject',
+            'no_drop': true,
+          });
+        }
+        if (proxied && group.cidrs.isNotEmpty) {
+          groupRouteRules.add({
+            'ip_cidr': group.cidrs,
+            'network': 'udp',
+            'port': 443,
+            'action': 'reject',
+            'no_drop': true,
+          });
+        }
+        if (group.domains.isNotEmpty) {
+          groupRouteRules.add({
+            'domain_suffix': group.domains,
+            'outbound': group.tag,
+          });
+        }
+        if (group.cidrs.isNotEmpty) {
+          groupRouteRules.add({'ip_cidr': group.cidrs, 'outbound': group.tag});
+        }
+      }
+    }
 
     final dnsServers = <Map<String, dynamic>>[
       {
@@ -506,6 +643,11 @@ class SingBoxConfig {
         },
       if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
         {'domain_suffix': proxyDomains, 'server': 'remote'},
+      // Strategy-group DNS after the manual lists (manual choices
+      // win) and before geosite-cn (a group pointing at a node must
+      // not be resolved as CN-direct just because its domain is in
+      // geosite-cn, and vice versa).
+      ...groupDnsRules,
       // geosite-cn gets the same evaluate/respond/backup fallback
       // as the direct domains above: with only the primary here, a
       // dead 223.5.5.5 would leave every CN domain unresolvable in
@@ -571,6 +713,11 @@ class SingBoxConfig {
       {'domain_suffix': directDomains, 'outbound': 'direct'},
       if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
         {'domain_suffix': proxyDomains, 'outbound': selectorTag},
+      // Strategy-group classification after the manual lists and
+      // before CN direct: a group the user pointed at a node must
+      // win over geoip/geosite-cn, and a group pointing at 直连
+      // must win over the final 默认分流 selector.
+      ...groupRouteRules,
       if (hasRuleSets)
         {
           'rule_set': ['geoip-cn', 'geosite-cn'],
@@ -582,6 +729,20 @@ class SingBoxConfig {
       if (mode != RouteMode.direct)
         {'network': 'udp', 'port': 443, 'action': 'reject', 'no_drop': true},
     ];
+
+    // One selector per group, all sharing the single urltest
+    // "auto". 默认分流 keeps the historical 'proxy' tag and stays
+    // first (health/latency code reads it); the other groups
+    // follow the urltest in delivered order.
+    Map<String, dynamic> groupSelector(StrategyGroup group) => {
+      'type': 'selector',
+      'tag': group.tag,
+      'outbounds': [autoTag, ...names, 'direct'],
+      'default': selectionFor(group),
+      // Switching must kill existing (possibly stuck) connections,
+      // or users conclude switching "did nothing".
+      'interrupt_exist_connections': true,
+    };
 
     return {
       'log': {'level': 'info', 'timestamp': true, 'output': ?logPath},
@@ -627,15 +788,7 @@ class SingBoxConfig {
           },
       ],
       'outbounds': [
-        {
-          'type': 'selector',
-          'tag': selectorTag,
-          'outbounds': [autoTag, ...names],
-          'default': autoTag,
-          // Switching nodes must kill existing (possibly stuck)
-          // connections, or users conclude switching "did nothing".
-          'interrupt_exist_connections': true,
-        },
+        groupSelector(effectiveRouting.defaultGroup),
         {
           'type': 'urltest',
           'tag': autoTag,
@@ -645,6 +798,8 @@ class SingBoxConfig {
           'tolerance': 50,
           'interrupt_exist_connections': true,
         },
+        for (final group in groups)
+          if (!group.isDefaultGroup) groupSelector(group),
         // Alternate node hostname resolution between the two direct
         // DoH servers: if one resolver IP is unreachable, the nodes
         // on the other resolver still connect and urltest picks a
@@ -695,6 +850,7 @@ class SingBoxConfig {
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
     RoutingRules? routing,
+    Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
   }) => jsonEncode(
     build(
@@ -710,6 +866,7 @@ class SingBoxConfig {
       mixedPort: mixedPort,
       clashPort: clashPort,
       routing: routing,
+      groupSelections: groupSelections,
       onNodeDropped: onNodeDropped,
     ),
   );

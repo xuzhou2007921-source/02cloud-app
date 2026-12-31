@@ -215,11 +215,23 @@ class Storage {
   /// user is told instead of silently staying on the old version.
   String get pendingUpdateVersion =>
       _prefs?.getString('pending_update_version') ?? '';
-  Future<void> setPendingUpdateVersion(String v) async {
+
+  /// Build number of that pending update, 0 when unknown (recorded
+  /// by an older app version, or the server reported no build).
+  /// Lets the next launch tell a same-version re-release that did
+  /// not install from one that did.
+  int get pendingUpdateBuild => _prefs?.getInt('pending_update_build') ?? 0;
+  Future<void> setPendingUpdateVersion(String v, {int buildCode = 0}) async {
     if (v.isEmpty) {
       await _prefs?.remove('pending_update_version');
+      await _prefs?.remove('pending_update_build');
     } else {
       await _prefs?.setString('pending_update_version', v);
+      if (buildCode > 0) {
+        await _prefs?.setInt('pending_update_build', buildCode);
+      } else {
+        await _prefs?.remove('pending_update_build');
+      }
     }
   }
 
@@ -275,6 +287,30 @@ class Storage {
   Future<void> setSelectedNode(String name) async =>
       _prefs?.setString('selected_node', name);
 
+  /// Saved strategy-group choices: group name -> 'auto' | 'direct'
+  /// | node name. Groups the user never touched are absent and use
+  /// their delivered/built-in default. The 默认分流 entry mirrors
+  /// [selectedNode] (the historical node picker); both are written
+  /// together so downgrading to an older app keeps the node choice.
+  Map<String, String> get groupSelections {
+    final raw = _prefs?.getString('group_selections');
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final e in decoded.entries)
+          if (e.value is String && (e.value as String).isNotEmpty)
+            e.key.toString(): e.value as String,
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> setGroupSelections(Map<String, String> selections) async =>
+      _prefs?.setString('group_selections', jsonEncode(selections));
+
   bool get autoConnect => _prefs?.getBool('auto_connect') ?? false;
   Future<void> setAutoConnect(bool v) async =>
       _prefs?.setBool('auto_connect', v);
@@ -283,8 +319,10 @@ class Storage {
   Future<void> setThemeMode(String v) async =>
       _prefs?.setString('theme_mode', v);
 
-  /// Update version the user tapped 暂不更新 on; the startup check
-  /// stays quiet for that version (manual check still shows it).
+  /// Update the user tapped 暂不更新 on, as a ClientUpdate
+  /// dismissKey ('version' or 'version+build'); the startup check
+  /// stays quiet for that exact release (manual check still shows
+  /// it, and a newer build of the same version prompts again).
   String get dismissedUpdateVersion =>
       _prefs?.getString('dismissed_update_version') ?? '';
   Future<void> setDismissedUpdateVersion(String v) async =>

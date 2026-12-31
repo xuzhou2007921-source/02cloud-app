@@ -12,7 +12,12 @@ import 'src/portal_api.dart';
 import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.8';
+const appVersion = '3.0.0';
+
+/// Build number, matching pubspec's `+300`. Same-version
+/// re-releases bump only this; update detection compares it when
+/// the server reports a build_code for the same version.
+const appBuild = 300;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -79,6 +84,7 @@ class _CloudAppState extends State<CloudApp> {
   void initState() {
     super.initState();
     state.appVersion = appVersion;
+    state.appBuild = appBuild;
     state.onNotice = (msg) {
       _messengerKey.currentState
         ?..hideCurrentSnackBar()
@@ -859,7 +865,10 @@ Future<void> checkForUpdate(
   if (manual) await s.refresh();
   if (!context.mounted) return;
   final update = s.me?.updateFor(isWindows: _isWindows);
-  if (update == null || compareVersions(update.version, appVersion) <= 0) {
+  // Newer version, or same version with a higher build number
+  // (same-version re-release). No build_code from the server
+  // means version-only comparison, as before.
+  if (update == null || !update.isNewerThan(appVersion, appBuild)) {
     if (manual) {
       _snack(
         context,
@@ -871,12 +880,17 @@ Future<void> checkForUpdate(
   final forced = update.isForcedFor(appVersion);
   if (!manual &&
       !forced &&
-      s.storage.dismissedUpdateVersion == update.version) {
+      s.storage.dismissedUpdateVersion == update.dismissKey) {
     return;
   }
   if (!update.canInstallInApp) {
     if (manual || forced) {
-      _snack(context, '有新版本 ${update.version}，打开 02yun.top 登录后下载');
+      _snack(
+        context,
+        compareVersions(update.version, appVersion) == 0
+            ? '有更新可以装，打开 02yun.top 登录后下载'
+            : '有新版本 ${update.version}，打开 02yun.top 登录后下载',
+      );
     }
     return;
   }
@@ -888,7 +902,11 @@ Future<void> checkForUpdate(
       builder: (c) => PopScope(
         canPop: !forced,
         child: AlertDialog(
-          title: Text('有新版本 ${update.version}'),
+          title: Text(
+            compareVersions(update.version, appVersion) == 0
+                ? '有更新可以装'
+                : '有新版本 ${update.version}',
+          ),
           content: const Text(
             '你现在用的是便携版，没法在 app 里直接更新。'
             '请打开 02yun.top 登录后下载 Windows 安装版，装好以后就能在 app 里点更新了。',
@@ -913,7 +931,7 @@ Future<void> checkForUpdate(
         mode: LaunchMode.externalApplication,
       );
     } else if (!forced) {
-      await s.storage.setDismissedUpdateVersion(update.version);
+      await s.storage.setDismissedUpdateVersion(update.dismissKey);
     }
     return;
   }
@@ -926,12 +944,17 @@ Future<void> checkForUpdate(
       canPop: !forced,
       child: AlertDialog(
         title: Text(
-          forced ? '需要更新到 ${update.version}' : '有新版本 ${update.version}',
+          forced
+              ? '需要更新到 ${update.version}'
+              : compareVersions(update.version, appVersion) == 0
+              ? '有更新可以装'
+              : '有新版本 ${update.version}',
         ),
         content: Text(
           '${notes.isEmpty ? '' : '$notes\n\n'}'
           '当前版本 $appVersion$sizeText。点「立即更新」会在 app 里下载并安装，'
           '你的登录和设置都会保留。'
+          '${compareVersions(update.version, appVersion) == 0 ? '这次版本号不变，装好后还是显示 $appVersion。' : ''}'
           '${forced ? '\n\n这个版本太旧了，更新后才能继续使用。' : ''}',
         ),
         actions: [
@@ -949,7 +972,7 @@ Future<void> checkForUpdate(
     ),
   );
   if (go != true) {
-    if (!forced) await s.storage.setDismissedUpdateVersion(update.version);
+    if (!forced) await s.storage.setDismissedUpdateVersion(update.dismissKey);
     return;
   }
   if (!context.mounted) return;
@@ -1071,7 +1094,10 @@ Future<void> _downloadAndInstall(
       // Remember what we are installing; if the next launch is
       // still on this version, the install did not take and the
       // user is told (see AppState.init).
-      await s.storage.setPendingUpdateVersion(update.version);
+      await s.storage.setPendingUpdateVersion(
+        update.version,
+        buildCode: update.buildCode ?? 0,
+      );
       try {
         await Updater.windowsLaunchInstaller(file);
       } catch (_) {
@@ -1905,6 +1931,32 @@ class _LatencyPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = state;
+    // 默认分流 pointing at 直连 has no node latency to show.
+    if (s.selectedNode == StrategyGroup.directSelection) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+        decoration: BoxDecoration(
+          color: _greenOf(context)
+              .withValues(alpha: _isDark(context) ? .18 : .11),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.arrow_forward, size: 14, color: _greenOf(context)),
+            const SizedBox(width: 3),
+            Text(
+              '直连',
+              style: TextStyle(
+                color: _greenOf(context),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     // Latency of the node actually in use (selector truth), with an
     // honest label: 测速中 only while a test is really running,
     // 未测速 / 连不上 / 连接异常 otherwise — never a fake 测速中….
@@ -2278,7 +2330,7 @@ class _NodesTab extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '选择最快的节点连接',
+                      '这里选的是「默认分流」走哪个节点',
                       style: TextStyle(color: _muted(context), fontSize: 13.5),
                     ),
                   ],
@@ -2333,6 +2385,46 @@ class _NodesTab extends StatelessWidget {
                 if (context.mounted) _snack(context, e.toString());
               }
             },
+          ),
+          const SizedBox(height: 13),
+          _Card(
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => _StrategyGroupsPage(state: s)),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: Row(
+              children: [
+                const _GradientIcon(Icons.account_tree_outlined, size: 40),
+                const SizedBox(width: 13),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '策略组',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '不同网站走不同节点，比如人工智能、谷歌服务',
+                        style: TextStyle(
+                          color: _muted(context),
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right,
+                  size: 20,
+                  color: _muted(context).withValues(alpha: .7),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 16),
           if (s.nodes.isEmpty)
@@ -2713,6 +2805,222 @@ class _SignalBars extends StatelessWidget {
   }
 }
 
+// ---------------------------------------------------------- strategy
+/// 策略组二级页：每组一行，显示现在走什么，点开换。组名单来自
+/// 服务器下发（没有下发时用内置名单），这里不写死任何组名。
+class _StrategyGroupsPage extends StatelessWidget {
+  final AppState state;
+  const _StrategyGroupsPage({required this.state});
+
+  String _groupHint(StrategyGroup group) {
+    if (group.isDefaultGroup) return '没单独分出来的网站都走这里';
+    final parts = <String>[
+      if (group.domains.isNotEmpty) '${group.domains.length} 个网站',
+      if (group.cidrs.isNotEmpty) '${group.cidrs.length} 段地址',
+    ];
+    return parts.isEmpty ? '' : '包含 ${parts.join('、')}';
+  }
+
+  Future<void> _pick(BuildContext context, StrategyGroup group) async {
+    final s = state;
+    final current = s.selectionForGroup(group);
+    final options = <(String, String, IconData)>[
+      (StrategyGroup.autoSelection, '自动测速', Icons.autorenew),
+      for (final node in s.nodes) (node.name, node.name, Icons.language),
+      (StrategyGroup.directSelection, '直连', Icons.arrow_forward),
+    ];
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                group.name,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                group.isDefaultGroup
+                    ? '没单独分出来的网站走这里，选哪个？'
+                    : '「${group.name}」这类网站走哪里？',
+                style: TextStyle(color: _muted(c), fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              for (final (value, label, icon) in options)
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  leading: _TintIcon(icon),
+                  title: Text(label),
+                  subtitle: value == StrategyGroup.autoSelection
+                      ? const Text('自动选最快的节点')
+                      : value == StrategyGroup.directSelection
+                      ? const Text('不走节点，直接连接')
+                      : null,
+                  trailing: current == value
+                      ? const Icon(Icons.check, color: _accent)
+                      : null,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  onTap: () => Navigator.pop(c, value),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || picked == current) return;
+    try {
+      await s.selectGroup(group.name, picked);
+      if (context.mounted) {
+        _snack(
+          context,
+          s.routeMode == RouteMode.rule
+              ? '「${group.name}」已改成${s.groupSelectionLabel(group)}'
+              : '已记下来，切回规则模式后生效',
+        );
+      }
+    } catch (e) {
+      if (context.mounted) _snack(context, e.toString());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = state;
+    return AnimatedBuilder(
+      animation: s,
+      builder: (context, _) {
+        final groups = s.strategyGroups;
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: _overlayStyle(context),
+          child: Scaffold(
+            appBar: AppBar(
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              scrolledUnderElevation: 0,
+              title: const Text(
+                '策略组',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+              ),
+            ),
+            body: SafeArea(
+              child: _DesktopCenter(
+                maxWidth: 640,
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(20, 6, 20, 28),
+                  children: [
+                    Text(
+                      '把网站分成几类，每类可以单独选走哪个节点，或者直连。'
+                      '点一行就能换，连接中换也马上生效，不用断开重连。',
+                      style: TextStyle(
+                        color: _muted(context),
+                        fontSize: 13.5,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (s.routeMode != RouteMode.rule) ...[
+                      const SizedBox(height: 13),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _amberOf(context)
+                              .withValues(alpha: _isDark(context) ? .16 : .1),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: Text(
+                          '策略组只在规则模式生效。现在是${s.routeMode.label}模式，'
+                          '在这里改的选择会先记下来，切回规则模式后生效。',
+                          style: TextStyle(
+                            color: _amberOf(context),
+                            fontSize: 13.5,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
+                    for (var i = 0; i < groups.length; i++) ...[
+                      _FadeIn(
+                        index: i,
+                        child: _Card(
+                          onTap: () => _pick(context, groups[i]),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 14,
+                          ),
+                          child: Row(
+                            children: [
+                              _GradientIcon(
+                                groups[i].isDefaultGroup
+                                    ? Icons.hub_outlined
+                                    : Icons.folder_outlined,
+                                size: 40,
+                              ),
+                              const SizedBox(width: 13),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      groups[i].name,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _groupHint(groups[i]),
+                                      style: TextStyle(
+                                        color: _muted(context),
+                                        fontSize: 12.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Text(
+                                s.groupSelectionLabel(groups[i]),
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: _accent,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.chevron_right,
+                                size: 20,
+                                color: _muted(context).withValues(alpha: .7),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 11),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 // ---------------------------------------------------------------- me
 class _MeTab extends StatelessWidget {
   final AppState state;
@@ -2795,7 +3103,9 @@ class _MeTab extends StatelessWidget {
     final s = state;
     final me = s.me;
     final latest = me?.latestVersion(isWindows: _isWindows);
-    final hasUpdate = latest != null && compareVersions(latest, appVersion) > 0;
+    final latestUpdate = me?.updateFor(isWindows: _isWindows);
+    final hasUpdate =
+        latestUpdate != null && latestUpdate.isNewerThan(appVersion, appBuild);
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
       children: [
@@ -2913,7 +3223,10 @@ class _MeTab extends StatelessWidget {
                   icon: Icons.system_update_outlined,
                   title: '检查更新',
                   subtitle: hasUpdate
-                      ? '当前版本 $appVersion · 最新版本 $latest'
+                      ? latest != null &&
+                                compareVersions(latest, appVersion) > 0
+                            ? '当前版本 $appVersion · 最新版本 $latest'
+                            : '当前版本 $appVersion · 有更新可以装'
                       : '当前版本 $appVersion · 已是最新版本',
                   trailing: hasUpdate
                       ? Container(

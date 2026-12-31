@@ -97,6 +97,13 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// Set by main() so log exports carry the real app version.
   String appVersion = '';
 
+  /// Build number matching [appVersion] (pubspec `+N`), set by
+  /// main(). Same-version re-releases are told apart by this.
+  int appBuild = 0;
+
+  String get appVersionLabel =>
+      appBuild > 0 ? '$appVersion+$appBuild' : appVersion;
+
   bool ready = false;
   String? token;
   MeInfo? me;
@@ -129,12 +136,32 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   String? healthMessage;
   bool clashReachable = false;
   DateTime? lastProbeOkAt;
-  String selectedNode = 'auto'; // 'auto' = urltest group
+
+  /// Saved strategy-group choices: group name -> 'auto' | 'direct'
+  /// | node name. Groups absent here use their own default.
+  Map<String, String> groupSelections = {};
+
+  /// The 默认分流 group's choice — exactly what the historical node
+  /// picker edits, so the two can never disagree. 'auto' = urltest
+  /// group, 'direct' = no node, otherwise a node name. Persisted
+  /// both inside [groupSelections] and under the legacy
+  /// selected_node key (see Storage.groupSelections).
+  String get selectedNode =>
+      groupSelections[StrategyGroup.defaultGroupName] ??
+      StrategyGroup.autoSelection;
+  set selectedNode(String name) =>
+      groupSelections[StrategyGroup.defaultGroupName] = name;
 
   /// Selector's actual current outbound / auto group's actual node,
   /// from the Clash API — the only truthful "current node".
   String? selectorNow;
   String? autoNow;
+
+  /// Every group selector's actual current outbound by group name,
+  /// from the Clash API; empty while disconnected. The strategy
+  /// page shows this when available so a taken-over core cannot be
+  /// mislabeled with a stale saved choice.
+  Map<String, String> groupNow = {};
 
   Map<String, LatencyInfo> latencyInfo = {};
   bool testingLatency = false;
@@ -275,6 +302,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   };
 
   String get currentNodeLabel {
+    if (selectedNode == StrategyGroup.directSelection) return '直连';
     if (selectedNode == 'auto') {
       final now = autoNow;
       if (now != null && now.isNotEmpty && nodes.any((n) => n.name == now)) {
@@ -287,9 +315,49 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Latency of the node traffic actually uses right now.
   LatencyInfo? get currentLatency {
+    if (selectedNode == StrategyGroup.directSelection) return null;
     final name = selectedNode == 'auto' ? autoNow : selectedNode;
     if (name == null) return null;
     return latencyInfo[name];
+  }
+
+  /// Groups currently in effect (server-delivered or built-in),
+  /// in classification order. The UI renders this list as-is.
+  List<StrategyGroup> get strategyGroups => routingRules.groups;
+
+  /// The choice [group] runs with: the saved choice when it still
+  /// names a real member, otherwise the group's own default. A
+  /// saved node name is kept while the node list is still empty
+  /// (startup, before the first refresh) so it is not forgotten.
+  String selectionForGroup(StrategyGroup group) {
+    final chosen = groupSelections[group.name];
+    if (chosen == StrategyGroup.autoSelection ||
+        chosen == StrategyGroup.directSelection) {
+      return chosen!;
+    }
+    if (chosen != null &&
+        chosen.isNotEmpty &&
+        (nodes.isEmpty || nodes.any((n) => n.name == chosen))) {
+      return chosen;
+    }
+    return group.defaultSelection;
+  }
+
+  /// Plain-language label for a group's current choice, preferring
+  /// the core's actual selector state while connected.
+  String groupSelectionLabel(StrategyGroup group) {
+    final actual = connected ? groupNow[group.name] : null;
+    final selection = actual ?? selectionForGroup(group);
+    return switch (selection) {
+      StrategyGroup.autoSelection =>
+        autoNow != null &&
+                autoNow!.isNotEmpty &&
+                nodes.any((n) => n.name == autoNow)
+            ? '自动测速 · $autoNow'
+            : '自动测速',
+      StrategyGroup.directSelection => '直连',
+      _ => selection,
+    };
   }
 
   void _emitNotice(String message) {
@@ -323,6 +391,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       autostart = await WindowsPlatform.instance.autostartEnabled();
       _updateTray();
     }
+    groupSelections = storage.groupSelections;
+    // The legacy selected_node key wins for 默认分流： it is what an
+    // older app version (downgrade) would have updated, and every
+    // change here writes both keys, so they agree in normal use.
+    // This is also the migration path for pre-3.0.0 installs,
+    // which have no group_selections at all.
     selectedNode = storage.selectedNode;
     nodes = await storage.cachedNodes();
     nodesUpdatedAt = storage.nodesCacheUpdatedAt;
@@ -360,15 +434,25 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       await _takeoverRunningCore();
     }
     // Did the last in-app update actually take? If we are still
-    // older than the version the installer was installing, say so
-    // instead of silently staying on the old build.
+    // older than what the installer was installing — a lower
+    // version, or the same version with a lower build — say so
+    // instead of silently staying on the old build. A pending
+    // build of 0 (recorded before build numbers existed) can only
+    // be judged by version.
     final pendingUpdate = storage.pendingUpdateVersion;
+    final pendingBuild = storage.pendingUpdateBuild;
     if (pendingUpdate.isNotEmpty && appVersion.isNotEmpty) {
       await storage.setPendingUpdateVersion('');
-      if (compareVersions(appVersion, pendingUpdate) < 0) {
-        updateFailureNotice =
-            '上次更新到 $pendingUpdate 没装上，现在还是 $appVersion。'
-            '可以再点一次「检查更新」，或打开 02yun.top 登录后下载安装。';
+      final byVersion = compareVersions(appVersion, pendingUpdate);
+      final stillOlder =
+          byVersion < 0 ||
+          (byVersion == 0 && pendingBuild > 0 && pendingBuild > appBuild);
+      if (stillOlder) {
+        updateFailureNotice = byVersion == 0
+            ? '上次那个更新没装上，现在还是 $appVersion。'
+                  '可以再点一次「检查更新」，或打开 02yun.top 登录后下载安装。'
+            : '上次更新到 $pendingUpdate 没装上，现在还是 $appVersion。'
+                  '可以再点一次「检查更新」，或打开 02yun.top 登录后下载安装。';
       }
     }
     final resume = storage.resumeAfterUpdate;
@@ -430,6 +514,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       sessionTraffic = (up: 0, down: 0);
       selectorNow = null;
       autoNow = null;
+      groupNow = {};
       latencyInfo = {};
       testingLatency = false;
       transportNotice = null;
@@ -513,8 +598,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         latencyInfo = {};
         nodesVerified = false;
         nodesUpdatedAt = null;
+        groupSelections = {};
         selectedNode = 'auto';
         await storage.setSelectedNode('auto');
+        await storage.setGroupSelections(groupSelections);
         await storage.clearNodesCache();
       }
       token = r.token;
@@ -700,9 +787,25 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       nodes = newNodes!;
       nodesVerified = true;
       nodesUpdatedAt = DateTime.now();
-      if (selectedNode != 'auto' && !nodes.any((n) => n.name == selectedNode)) {
-        selectedNode = 'auto';
-        await storage.setSelectedNode('auto');
+      // A group choice naming a node that no longer exists falls
+      // back to that group's default instead of pointing at a
+      // missing outbound.
+      var selectionsPruned = false;
+      for (final entry in groupSelections.entries.toList()) {
+        final choice = entry.value;
+        if (choice != StrategyGroup.autoSelection &&
+            choice != StrategyGroup.directSelection &&
+            !nodes.any((n) => n.name == choice)) {
+          groupSelections.remove(entry.key);
+          selectionsPruned = true;
+        }
+      }
+      if (selectionsPruned) {
+        if (!groupSelections.containsKey(StrategyGroup.defaultGroupName)) {
+          selectedNode = StrategyGroup.autoSelection;
+        }
+        await storage.setSelectedNode(selectedNode);
+        await storage.setGroupSelections(groupSelections);
       }
       if (nodes.isEmpty) {
         await storage.clearNodesCache();
@@ -899,6 +1002,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         mixedPort: plan.mixedPort,
         clashPort: plan.clashPort,
         routing: routingRules,
+        groupSelections: groupSelections,
         onNodeDropped: (name, reason) {
           if (!droppedNodes.contains(name)) droppedNodes.add(name);
         },
@@ -970,12 +1074,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     await _applySelectionAndProbe(healInline: healInline);
   }
 
-  /// Wait for the core to answer, apply the remembered selection,
-  /// then probe. The core can take a few seconds to come up on a
-  /// slow device; judging failure before it is up caused false
-  /// 连接异常 + needless auto-reconnects, so wait up to ~10s and
-  /// even then stay in checking — the periodic health check makes
-  /// the final call with confirmation, not this first look.
+  /// Wait for the core to answer, apply the remembered group
+  /// selections, then probe. The core can take a few seconds to
+  /// come up on a slow device; judging failure before it is up
+  /// caused false 连接异常 + needless auto-reconnects, so wait up
+  /// to ~10s and even then stay in checking — the periodic health
+  /// check makes the final call with confirmation, not this first
+  /// look.
+  ///
+  /// Selections are re-applied through the Clash API even though
+  /// the generated config already carries them as selector
+  /// defaults: the core's cache file can restore a previous
+  /// session's selector state over the config default, and a
+  /// choice changed while disconnected must win.
   Future<void> _applySelectionAndProbe({bool healInline = false}) async {
     var ready = false;
     for (var i = 0; i < 20; i++) {
@@ -994,12 +1105,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return;
     }
-    if (selectedNode != 'auto') {
+    var applyFailed = false;
+    for (final group in routingRules.groups) {
       try {
-        await _clash!.select(selectedNode);
+        await _clash!.select(selectionForGroup(group), tag: group.tag);
       } catch (_) {
-        _emitNotice('恢复上次选的节点失败，先用自动选择');
+        applyFailed = true;
       }
+    }
+    if (applyFailed) {
+      _emitNotice('恢复上次的策略组选择失败，先用默认选择');
     }
     await _probeHealth(healInline: healInline);
   }
@@ -1033,6 +1148,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     latencyInfo = {};
     selectorNow = null;
     autoNow = null;
+    groupNow = {};
     notifyListeners();
   }
 
@@ -1209,6 +1325,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   bool _selectionOk(bool anyLatencyOk) => switch (routeMode) {
     RouteMode.direct => true,
+    // 默认分流 pointing at 直连： main traffic bypasses nodes by
+    // the user's choice, like direct mode. Per-group choices are
+    // not health-judged here; their latency still shows per node.
+    _ when selectedNode == StrategyGroup.directSelection => true,
     _ when selectedNode == 'auto' => anyLatencyOk,
     _ => latencyInfo[selectedNode]?.status == LatencyStatus.ok,
   };
@@ -1354,31 +1474,62 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   // ------------------------------------------------------- selection
 
-  /// Select a node ('auto' or a node name). When connected, the
-  /// switch is applied to the core first; on failure the UI rolls
-  /// back to the previous selection and says so (P1-12).
-  Future<void> selectNode(String name) async {
-    if (name == selectedNode) return;
-    if (_opBusy) {
-      throw CoreException('正在处理上一次操作，请稍等再切换节点');
+  /// Select a node ('auto', 'direct', or a node name) for the
+  /// 默认分流 group — the historical node picker. See [selectGroup].
+  Future<void> selectNode(String name) =>
+      selectGroup(StrategyGroup.defaultGroupName, name);
+
+  /// Point strategy group [groupName] at [selection] ('auto',
+  /// 'direct', or a node name). When connected, the switch goes
+  /// through the Clash API selector directly — no core restart —
+  /// and is applied to the core first; on failure the saved choice
+  /// is left untouched and the error says so (P1-12). When
+  /// disconnected the choice is only saved and takes effect on the
+  /// next connect (and in rule mode; other modes ignore group
+  /// classification but keep the choice).
+  Future<void> selectGroup(String groupName, String selection) async {
+    final group = routingRules.groups
+        .where((g) => g.name == groupName)
+        .firstOrNull;
+    if (group == null) {
+      throw CoreException('这个策略组不存在了，请刷新后再试');
     }
-    final previous = selectedNode;
+    if (selection != StrategyGroup.autoSelection &&
+        selection != StrategyGroup.directSelection &&
+        !nodes.any((n) => n.name == selection)) {
+      throw CoreException('这个节点不存在了，请刷新后再试');
+    }
+    if (selection == selectionForGroup(group) &&
+        groupSelections.containsKey(groupName)) {
+      return;
+    }
+    if (_opBusy) {
+      throw CoreException('正在处理上一次操作，请稍等再切换');
+    }
     if (connected) {
       if (_clash == null) {
-        throw CoreException('现在没法切换节点，请先重新连接');
+        throw CoreException('现在没法切换，请先重新连接');
       }
       try {
-        await _clash!.select(name == 'auto' ? SingBoxConfig.autoTag : name);
+        await _clash!.select(selection, tag: group.tag);
       } catch (_) {
-        selectedNode = previous;
         notifyListeners();
-        throw CoreException('切换节点失败，已恢复原来的节点');
+        throw CoreException(
+          group.isDefaultGroup
+              ? '切换节点失败，已恢复原来的节点'
+              : '切换「$groupName」失败，已恢复原来的选择',
+        );
       }
+      groupNow = {...groupNow, groupName: selection};
+      if (group.isDefaultGroup) selectorNow = selection;
     }
-    selectedNode = name;
-    await storage.setSelectedNode(name);
+    groupSelections = {...groupSelections, groupName: selection};
+    await storage.setGroupSelections(groupSelections);
+    if (group.isDefaultGroup) {
+      await storage.setSelectedNode(selection);
+    }
     notifyListeners();
-    if (connected) {
+    if (connected && group.isDefaultGroup) {
       await _probeHealth();
     }
   }
@@ -1595,6 +1746,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         if (!stale()) {
           selectorNow = p.current;
           autoNow = p.autoNow;
+          groupNow = {
+            for (final g in routingRules.groups)
+              if (p.groupNow[g.tag] != null) g.name: p.groupNow[g.tag]!,
+          };
         }
       } catch (_) {}
       return result.values.any((v) => v != null);
@@ -1654,7 +1809,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     String stamp(DateTime t) =>
         '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
     return formatLogExport(
-      appVersion: appVersion.isEmpty ? '未知' : appVersion,
+      appVersion: appVersion.isEmpty ? '未知' : appVersionLabel,
       time: DateTime.now(),
       nodeLabel: currentNodeLabel,
       modeLabel: routeMode.label,
@@ -1664,6 +1819,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       latencyLines: [
         for (final n in nodes)
           '${n.name}：${latencyLabel(latencyInfo[n.name], testing: testingLatency)}',
+      ],
+      groupLines: [
+        for (final g in routingRules.groups)
+          '${g.name}=${groupSelectionLabel(g)}',
       ],
       reconnectLines: [
         for (final r in reconnectHistory) '${stamp(r.at)} ${r.reason}',

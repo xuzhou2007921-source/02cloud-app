@@ -461,7 +461,19 @@ void main() {
     final tags = (c['outbounds'] as List)
         .map((o) => (o as Map)['tag'])
         .toList();
-    expect(tags, ['proxy', 'auto', 'good', 'direct', 'block']);
+    expect(tags, [
+      'proxy',
+      'auto',
+      '人工智能',
+      '谷歌服务',
+      '电报消息',
+      '海外抖音',
+      '大陆抖音',
+      '苹果服务',
+      'good',
+      'direct',
+      'block',
+    ]);
     expect(
       () => SingBoxConfig.build(
         nodes: [n('bad', 'trojan', 'node.example.com', 443)],

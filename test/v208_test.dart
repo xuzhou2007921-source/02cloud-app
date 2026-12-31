@@ -375,19 +375,33 @@ void main() {
   group('version consistency', () {
     // v2.0.8 first release forgot lib/main.dart's appVersion constant,
     // so the UI kept showing 2.0.7 after updating. Keep them in sync.
-    test('appVersion constant matches pubspec versionName', () {
+    // v3.0.0: appBuild must match pubspec's +build too, or
+    // same-version update detection compares against a wrong number,
+    // and the Windows installer version must match appVersion.
+    test('appVersion/appBuild match pubspec and installer', () {
       final main = File('lib/main.dart').readAsStringSync();
       final pubspec = File('pubspec.yaml').readAsStringSync();
-      final constant = RegExp(
-        r"const appVersion = '([0-9]+\.[0-9]+\.[0-9]+)';",
-      ).firstMatch(main)?.group(1);
-      final versionName = RegExp(
-        r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)',
+      final installer = File('installer/02cloud.iss').readAsStringSync();
+      final constant = RegExp(r"const appVersion = '([0-9]+\.[0-9]+\.[0-9]+)';")
+          .firstMatch(main)
+          ?.group(1);
+      final buildConstant = RegExp(r'const appBuild = ([0-9]+);')
+          .firstMatch(main)
+          ?.group(1);
+      final pubspecMatch = RegExp(
+        r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)',
         multiLine: true,
-      ).firstMatch(pubspec)?.group(1);
+      ).firstMatch(pubspec);
+      final installerVersion = RegExp(
+        r'#define MyAppVersion "([0-9]+\.[0-9]+\.[0-9]+)"',
+      ).firstMatch(installer)?.group(1);
       expect(constant, isNotNull);
-      expect(versionName, isNotNull);
-      expect(constant, versionName);
+      expect(buildConstant, isNotNull);
+      expect(pubspecMatch, isNotNull);
+      expect(installerVersion, isNotNull);
+      expect(constant, pubspecMatch!.group(1));
+      expect(buildConstant, pubspecMatch.group(2));
+      expect(installerVersion, constant);
     });
   });
 }

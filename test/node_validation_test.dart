@@ -114,6 +114,12 @@ void main() {
       expect(tagsOf(c), [
         'proxy',
         'auto',
+        '人工智能',
+        '谷歌服务',
+        '电报消息',
+        '海外抖音',
+        '大陆抖音',
+        '苹果服务',
         '新加坡—01',
         '新加坡—03',
         '新加坡—02',
@@ -355,7 +361,19 @@ void main() {
       // report and the exact tag list instead of tag absence.
       final (:config, :dropped) = buildWith([hy2(name: 'proxy')]);
       expect(dropped, [('proxy', 'reserved name')]);
-      expect(tagsOf(config), ['proxy', 'auto', 'keeper', 'direct', 'block']);
+      expect(tagsOf(config), [
+        'proxy',
+        'auto',
+        '人工智能',
+        '谷歌服务',
+        '电报消息',
+        '海外抖音',
+        '大陆抖音',
+        '苹果服务',
+        'keeper',
+        'direct',
+        'block',
+      ]);
       expectDropped(hy2(name: '  '), 'empty name');
       expectDropped(hy2(name: 'bad-port', port: 70000), 'invalid port');
       expectDropped(
