@@ -579,7 +579,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _authenticate(() => api.login(username.trim(), password));
 
   /// Register in-app (invite code + QQ email) and land logged in:
-  /// PortalApi.register already chained the client login, so the
+  /// /api/client/register returns the token directly, so the
   /// rest is exactly the login path.
   Future<void> register({
     required String inviteCode,

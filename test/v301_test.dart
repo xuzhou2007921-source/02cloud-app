@@ -55,33 +55,18 @@ void main() {
   });
 
   group('PortalApi.register', () {
-    test('bootstraps CSRF, registers, then logs in for a token', () async {
+    test('one call to /api/client/register returns the token', () async {
       final seen = <http.Request>[];
       final api = PortalApi(
         MockClient((req) async {
           seen.add(req);
-          switch (req.url.path) {
-            case '/api/me':
-              return jsonResp({
-                'success': true,
-                'user': null,
-                'csrf': 'c1',
-              }, 200);
-            case '/api/register':
-              return jsonResp({
-                'success': true,
-                'user': {'username': 'friend_1', 'is_admin': false},
-              }, 200);
-            case '/api/client/login':
-              return jsonResp({
-                'success': true,
-                'token': 'tok',
-                'token_expires_at': 9999999999,
-                'user': {'username': 'friend_1', 'is_admin': false},
-                'site_name': '02 云',
-              }, 200);
-          }
-          return http.Response('{}', 404);
+          return jsonResp({
+            'success': true,
+            'token': 'tok',
+            'token_expires_at': 9999999999,
+            'user': {'username': 'friend_1', 'is_admin': false},
+            'site_name': '02 云',
+          }, 200);
         }),
       );
       final r = await api.register(
@@ -92,15 +77,8 @@ void main() {
       );
       expect(r.token, 'tok');
       expect(r.username, 'friend_1');
-      expect(seen.map((e) => e.url.path), [
-        '/api/me',
-        '/api/register',
-        '/api/client/login',
-      ]);
-      final reg = seen[1];
-      expect(reg.headers['Cookie'], 'portal_csrf=c1');
-      expect(reg.headers['X-Portal-CSRF'], 'c1');
-      expect(jsonDecode(reg.body), {
+      expect(seen.map((e) => e.url.path), ['/api/client/register']);
+      expect(jsonDecode(seen.single.body), {
         'username': 'friend_1',
         'password': 'password8',
         'invite_code': 'ABCD-EFGH-IJKL',
@@ -112,21 +90,14 @@ void main() {
       Map<String, dynamic>? regBody;
       final api = PortalApi(
         MockClient((req) async {
-          switch (req.url.path) {
-            case '/api/me':
-              return jsonResp({'success': true, 'csrf': 'c1'}, 200);
-            case '/api/register':
-              regBody = jsonDecode(req.body) as Map<String, dynamic>;
-              return jsonResp({'success': true}, 200);
-            default:
-              return jsonResp({
-                'success': true,
-                'token': 'tok',
-                'token_expires_at': 9999999999,
-                'user': {'username': 'friend_1', 'is_admin': false},
-                'site_name': '02 云',
-              }, 200);
-          }
+          regBody = jsonDecode(req.body) as Map<String, dynamic>;
+          return jsonResp({
+            'success': true,
+            'token': 'tok',
+            'token_expires_at': 9999999999,
+            'user': {'username': 'friend_1', 'is_admin': false},
+            'site_name': '02 云',
+          }, 200);
         }),
       );
       final r = await api.register(
@@ -139,16 +110,12 @@ void main() {
       expect(regBody?['invite_code'], '');
     });
 
-    test('server rejection surfaces its message, no login attempt', () async {
-      var loginTried = false;
+    test('server rejection surfaces its message', () async {
       final api = PortalApi(
-        MockClient((req) async {
-          if (req.url.path == '/api/me') {
-            return jsonResp({'success': true, 'csrf': 'c1'}, 200);
-          }
-          if (req.url.path == '/api/client/login') loginTried = true;
-          return jsonResp({'success': false, 'error': '邀请码无效、已用完或已过期'}, 400);
-        }),
+        MockClient(
+          (req) async =>
+              jsonResp({'success': false, 'error': '邀请码无效、已用完或已过期'}, 400),
+        ),
       );
       await expectLater(
         api.register(
@@ -162,37 +129,6 @@ void main() {
             (e) => e.message,
             'message',
             '邀请码无效、已用完或已过期',
-          ),
-        ),
-      );
-      expect(loginTried, isFalse);
-    });
-
-    test('registered but auto-login failed says so honestly', () async {
-      final api = PortalApi(
-        MockClient((req) async {
-          switch (req.url.path) {
-            case '/api/me':
-              return jsonResp({'success': true, 'csrf': 'c1'}, 200);
-            case '/api/register':
-              return jsonResp({'success': true}, 200);
-            default:
-              return jsonResp({'success': false, 'error': '尝试太频繁，请稍后再试'}, 429);
-          }
-        }),
-      );
-      await expectLater(
-        api.register(
-          inviteCode: 'x',
-          qqEmail: '123456@qq.com',
-          username: 'friend_1',
-          password: 'password8',
-        ),
-        throwsA(
-          isA<PortalException>().having(
-            (e) => e.message,
-            'message',
-            contains('注册成功'),
           ),
         ),
       );
