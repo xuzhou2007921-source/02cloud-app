@@ -9,6 +9,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -42,6 +43,9 @@ class LocalDnsTransport(
             ?: throw Exception("no underlying network for local DNS")
         val latch = CountDownLatch(1)
         val failure = AtomicReference<Exception?>(null)
+        // 308: after a timeout the late callback must not touch
+        // the exchange context the core may already have freed.
+        val completed = AtomicBoolean(false)
         DnsResolver.getInstance().rawQuery(
             network,
             message,
@@ -50,6 +54,7 @@ class LocalDnsTransport(
             null,
             object : DnsResolver.Callback<ByteArray> {
                 override fun onAnswer(answer: ByteArray, rcode: Int) {
+                    if (!completed.compareAndSet(false, true)) return
                     try {
                         ctx.rawSuccess(answer)
                     } finally {
@@ -58,6 +63,7 @@ class LocalDnsTransport(
                 }
 
                 override fun onError(error: DnsResolver.DnsException) {
+                    if (!completed.compareAndSet(false, true)) return
                     failure.set(
                         Exception("local DNS query failed (code ${error.code})")
                     )
@@ -66,6 +72,7 @@ class LocalDnsTransport(
             }
         )
         if (!latch.await(QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            completed.set(true)
             throw Exception("local DNS query timed out")
         }
         failure.get()?.let { throw it }
@@ -79,6 +86,7 @@ class LocalDnsTransport(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val latch = CountDownLatch(1)
             val failure = AtomicReference<Exception?>(null)
+            val completed = AtomicBoolean(false)
             DnsResolver.getInstance().query(
                 underlying,
                 host,
@@ -91,6 +99,7 @@ class LocalDnsTransport(
                         answer: List<java.net.InetAddress>,
                         rcode: Int
                     ) {
+                        if (!completed.compareAndSet(false, true)) return
                         try {
                             for (addr in answer) {
                                 val text = addr.hostAddress ?: continue
@@ -102,6 +111,7 @@ class LocalDnsTransport(
                     }
 
                     override fun onError(error: DnsResolver.DnsException) {
+                        if (!completed.compareAndSet(false, true)) return
                         failure.set(
                             Exception("local DNS lookup failed (code ${error.code})")
                         )
@@ -110,6 +120,7 @@ class LocalDnsTransport(
                 }
             )
             if (!latch.await(QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                completed.set(true)
                 throw Exception("local DNS lookup timed out")
             }
             failure.get()?.let { throw it }

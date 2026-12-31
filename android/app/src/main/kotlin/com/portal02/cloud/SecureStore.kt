@@ -20,6 +20,10 @@ object SecureStore {
     private const val ALIAS = "portal02_token_key"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
+    // 308: synchronized so two threads cannot generate the same
+    // alias concurrently and overwrite each other's key, orphaning
+    // ciphertext written under the first one.
+    @Synchronized
     private fun key(alias: String): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let {

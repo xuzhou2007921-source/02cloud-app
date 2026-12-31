@@ -201,21 +201,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun onStartCommandInner(intent: Intent?): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                // Stop takes a new generation, invalidating any start
-                // still queued or in flight (stop wins).
                 CoreLog.i("[trace] ACTION_STOP received")
-                val gen = generation.incrementAndGet()
-                userStopRequested = true
-                // 307: clear restore state FIRST, before the slow
-                // core shutdown, so a kill mid-stop cannot revive
-                // the tunnel on sticky restart / boot.
-                VpnState.clearConfig(this)
-                lastConfigInMemory = null
-                VpnState.set("stopping")
-                Thread(
-                    { stopCore(gen, clearConfig = true, stopService = true, reason = "user stop") },
-                    "core-stop"
-                ).start()
+                requestStopFromApp()
                 return START_NOT_STICKY
             }
             else -> {
@@ -241,6 +228,40 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return START_STICKY
     }
 
+    /**
+     * 308: stop entry point callable directly on the running
+     * instance (MainActivity), so a background stop never depends
+     * on startService() being allowed. Same semantics as
+     * ACTION_STOP (notification button / system).
+     */
+    fun requestStopFromApp() {
+        // Stop takes a new generation, invalidating any start
+        // still queued or in flight (stop wins).
+        val gen = generation.incrementAndGet()
+        userStopRequested = true
+        // 307: clear restore state FIRST, before the slow core
+        // shutdown, so a kill mid-stop cannot revive the tunnel
+        // on sticky restart / boot.
+        VpnState.clearConfig(this)
+        lastConfigInMemory = null
+        if (VpnState.state == "stopped" && commandServer == null && tunFd == null) {
+            // Already stopped: do not flap through "stopping".
+            CoreLog.i("[trace] stop requested but already stopped")
+            stopForegroundAndSelf()
+            return
+        }
+        VpnState.set("stopping")
+        Thread(
+            {
+                stopCore(
+                    gen, clearConfig = true, stopService = true,
+                    reason = "user stop", forceCloseTun = true
+                )
+            },
+            "core-stop"
+        ).start()
+    }
+
     override fun onRevoke() {
         // System/user revoked VPN permission: credentials must not
         // linger, and there is nothing to restore on boot.
@@ -248,7 +269,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val gen = generation.incrementAndGet()
         VpnState.clearConfig(this)
         Thread(
-            { stopCore(gen, clearConfig = true, stopService = true, reason = "vpn revoked") },
+            { stopCore(gen, clearConfig = true, stopService = true, reason = "vpn revoked", forceCloseTun = true) },
             "core-revoke-stop"
         ).start()
         super.onRevoke()
@@ -370,7 +391,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         clearConfig: Boolean,
         stopService: Boolean,
         keepRestoreFlag: Boolean = false,
-        reason: String
+        reason: String,
+        forceCloseTun: Boolean = false
     ) {
         coreLock.lock()
         try {
@@ -378,7 +400,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                 CoreLog.i("stop superseded before it ran (gen=$gen, $reason), skipping")
                 return
             }
-            doStopLocked(clearConfig, keepRestoreFlag, reason)
+            doStopLocked(clearConfig, keepRestoreFlag, reason, forceCloseTun)
             if (stopService && (gen == null || gen == generation.get())) {
                 stopForegroundAndSelf()
             }
@@ -388,9 +410,14 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     /** Caller must hold [coreLock]. */
-    private fun doStopLocked(clearConfig: Boolean, keepRestoreFlag: Boolean, reason: String) {
+    private fun doStopLocked(
+        clearConfig: Boolean,
+        keepRestoreFlag: Boolean,
+        reason: String,
+        forceCloseTun: Boolean = false
+    ) {
         CoreLog.i("[trace] core stopping ($reason)")
-        cleanupServerLocked()
+        cleanupServerLocked(forceCloseTun)
         if (clearConfig) {
             VpnState.clearConfig(this)
             lastConfigInMemory = null
@@ -400,29 +427,78 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         if (VpnState.state != "error") VpnState.set("stopped")
     }
 
-    /** Close and forget the command server + TUN. Caller holds [coreLock]. */
-    private fun cleanupServerLocked() {
-        try {
-            commandServer?.closeService()
-        } catch (e: Exception) {
-            CoreLog.w("closeService: ${e.message}")
-        }
-        try {
-            commandServer?.close()
-        } catch (e: Exception) {
-            CoreLog.w("commandServer close: ${e.message}")
+    /**
+     * Close and forget the command server + TUN. Caller holds
+     * [coreLock]. 308: the clean core close runs on a worker with
+     * a timeout. The dup'd TUN fd alone cannot drop the system
+     * VPN while a wedged core still holds the original fd, so
+     * when the clean close times out / fails on an explicit stop
+     * ([forceCloseTun]) we escalate: close our dup, stopSelf, and
+     * as the last resort kill the process — the only way to
+     * guarantee the system VPN really goes down. This only fires
+     * when the core is wedged; a normal stop never reaches it.
+     */
+    private fun cleanupServerLocked(forceCloseTun: Boolean = false) {
+        val server = commandServer
+        var closeOk = true
+        if (server != null) {
+            val closer = Thread({
+                try {
+                    server.closeService()
+                } catch (e: Exception) {
+                    CoreLog.w("closeService: ${e.message}")
+                    closeOk = false
+                }
+                try {
+                    server.close()
+                } catch (e: Exception) {
+                    CoreLog.w("commandServer close: ${e.message}")
+                    closeOk = false
+                }
+            }, "core-close")
+            closer.isDaemon = true
+            closer.start()
+            try {
+                closer.join(8_000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            if (closer.isAlive) {
+                closeOk = false
+                CoreLog.w("[trace] core close timed out after 8s")
+            }
         }
         // Always forget the server: reusing a closed/half-dead command
         // server for the next reload was a wedged-core path.
         commandServer = null
+        val hadTun = tunEstablished || tunFd != null
         try {
             tunFd?.close()
             CoreLog.i("[trace] tun fd closed")
         } catch (e: Exception) {
             CoreLog.w("[trace] tun fd close failed: ${e.message}")
+            closeOk = false
         }
         tunFd = null
         tunEstablished = false
+        if (!closeOk && forceCloseTun && hadTun) {
+            CoreLog.e(
+                "[trace] core did not close cleanly; forcing system VPN down"
+            )
+            postAlertNotification(
+                "02 云已断开", "连接核心没正常停下，已强制断开。重新打开 02 云即可再连接。"
+            )
+            stopForegroundAndSelf()
+            // Last resort: the wedged core still holds the
+            // original TUN fd; only process death releases it.
+            Thread({
+                try {
+                    Thread.sleep(300)
+                } catch (_: InterruptedException) {
+                }
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, "core-force-kill").start()
+        }
         // The core is gone (or going): unregister the network callbacks
         // and drop the listener so network changes while the VPN is off
         // cannot call into a dead core, and a failed start leaves no
@@ -1767,7 +1843,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val gen = generation.incrementAndGet()
         VpnState.set("stopping")
         Thread(
-            { stopCore(gen, clearConfig = true, stopService = true, reason = "core serviceStop") },
+            { stopCore(gen, clearConfig = true, stopService = true, reason = "core serviceStop", forceCloseTun = true) },
             "core-service-stop"
         ).start()
     }

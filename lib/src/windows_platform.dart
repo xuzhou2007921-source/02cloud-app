@@ -34,8 +34,9 @@ class WindowsPlatform {
     _handlerInstalled = true;
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'trayAction') {
-        final action = (call.arguments as Map?)?['action'] as String?;
-        if (action != null) _trayActions.add(action);
+        final args = call.arguments;
+        final action = args is Map ? args['action'] : null;
+        if (action is String) _trayActions.add(action);
       }
       return null;
     });
@@ -108,8 +109,8 @@ class WindowsPlatform {
     final r = await _invoke<Map<dynamic, dynamic>>('getSystemProxy');
     return (
       enabled: r?['enabled'] == true,
-      server: (r?['server'] as String?) ?? '',
-      override: (r?['override'] as String?) ?? '',
+      server: r?['server'] is String ? r!['server'] as String : '',
+      override: r?['override'] is String ? r!['override'] as String : '',
     );
   }
 

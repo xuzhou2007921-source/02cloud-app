@@ -437,6 +437,7 @@ class SingBoxConfig {
     RoutingRules? routing,
     Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
+    ({String username, String password})? probeAuth,
   }) {
     final effectiveRouting = routing ?? RoutingRules.defaults();
     final groups = effectiveRouting.groups;
@@ -493,6 +494,27 @@ class SingBoxConfig {
         return chosen!;
       }
       return group.defaultSelection;
+    }
+
+    // 308: 默认分流 pointing at 直连 — unclassified traffic goes
+    // direct, so its DNS must be real direct answers (not fakeip
+    // into the selector) and its QUIC must not be rejected.
+    final defaultDirect =
+        mode != RouteMode.direct &&
+        selectionFor(effectiveRouting.defaultGroup) ==
+            StrategyGroup.directSelection;
+    // Remote DNS detour: a selector that actually goes through a
+    // node. When 默认分流 is direct but another group is proxied,
+    // detouring remote DNS via 默认分流 would send it direct.
+    var remoteDetour = selectorTag;
+    if (defaultDirect) {
+      for (final group in groups) {
+        if (!group.isDefaultGroup &&
+            selectionFor(group) != StrategyGroup.directSelection) {
+          remoteDetour = group.tag;
+          break;
+        }
+      }
     }
 
     // Group DNS rules (rule mode only, in delivered group order so
@@ -586,7 +608,7 @@ class SingBoxConfig {
         'type': 'https',
         'tag': 'remote',
         'server': '8.8.8.8',
-        'detour': selectorTag,
+        'detour': remoteDetour,
       },
       // AliDNS over HTTPS (TCP 443 to IP literal 223.5.5.5): fast in CN,
       // immune to ISP plaintext DNS hijacking, and still resolves domain
@@ -674,7 +696,23 @@ class SingBoxConfig {
         },
         {'rule_set': 'geosite-cn', 'server': 'direct-dns-backup'},
       ],
-      if (mode != RouteMode.direct)
+      // Catch-all: fakeip when unclassified traffic goes through
+      // the 默认分流 selector; real direct answers (with backup)
+      // when 默认分流 is 直连 (308).
+      if (defaultDirect) ...[
+        {
+          'action': 'evaluate',
+          'server': 'direct-dns',
+          'tag': 'default-direct-primary',
+          'timeout': '3s',
+        },
+        {
+          'match_response': 'default-direct-primary',
+          'response_rcode': 'NOERROR',
+          'action': 'respond',
+        },
+        {'server': 'direct-dns-backup'},
+      ] else if (mode != RouteMode.direct)
         {
           'query_type': ['A', 'AAAA'],
           'server': 'fakeip',
@@ -731,8 +769,9 @@ class SingBoxConfig {
         },
       // Remaining UDP 443 would go through the proxy (final):
       // reject for fast TCP fallback. Direct/CN/private QUIC above
-      // is untouched.
-      if (mode != RouteMode.direct)
+      // is untouched, and when 默认分流 is 直连 the remaining QUIC
+      // is direct too, so it is kept (308).
+      if (mode != RouteMode.direct && !defaultDirect)
         {'network': 'udp', 'port': 443, 'action': 'reject', 'no_drop': true},
     ];
 
@@ -766,6 +805,15 @@ class SingBoxConfig {
             'tag': 'mixed-in',
             'listen': '127.0.0.1',
             'listen_port': mixedPort,
+            // 308: the temporary probe proxy requires random
+            // credentials so other apps cannot borrow it.
+            if (inbound == InboundKind.latencyProbe && probeAuth != null)
+              'users': [
+                {
+                  'username': probeAuth.username,
+                  'password': probeAuth.password,
+                },
+              ],
             // The app sets/restores the WinINET system proxy itself so
             // it can restore the user's previous values exactly, even
             // after a crash (see WindowsCore).
@@ -863,6 +911,7 @@ class SingBoxConfig {
     RoutingRules? routing,
     Map<String, String> groupSelections = const {},
     void Function(String nodeName, String reason)? onNodeDropped,
+    ({String username, String password})? probeAuth,
   }) => jsonEncode(
     build(
       nodes: nodes,
@@ -879,6 +928,7 @@ class SingBoxConfig {
       routing: routing,
       groupSelections: groupSelections,
       onNodeDropped: onNodeDropped,
+      probeAuth: probeAuth,
     ),
   );
 }

@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+306```. Same-version
+/// Build number, matching pubspec's `+308`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 307;
+const appBuild = 308;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -544,6 +544,8 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   Future<void> _login() async {
+    // 308: Enter key / double tap while a login is in flight.
+    if (widget.state.busy) return;
     if (_user.text.trim().isEmpty || _pass.text.isEmpty) {
       setState(() => _error = '请输入用户名和密码');
       return;
@@ -1138,7 +1140,25 @@ class GradientButton extends StatelessWidget {
 /// [manual] 为 false 时是启动后的静默检查：不刷新、不提示「已是
 /// 最新」，用户点过「暂不更新」的版本不再弹（手动检查仍会弹）。
 /// 服务器下发的 min_version 高于当前版本时强制更新，不能暂缓。
+bool _updateCheckInFlight = false;
+
 Future<void> checkForUpdate(
+  BuildContext context,
+  AppState s, {
+  bool manual = true,
+}) async {
+  // 308: startup check + manual tap must not stack dialogs or
+  // start two downloads of the same package.
+  if (_updateCheckInFlight) return;
+  _updateCheckInFlight = true;
+  try {
+    await _checkForUpdateInner(context, s, manual: manual);
+  } finally {
+    _updateCheckInFlight = false;
+  }
+}
+
+Future<void> _checkForUpdateInner(
   BuildContext context,
   AppState s, {
   bool manual = true,
@@ -1352,7 +1372,9 @@ Future<void> _downloadAndInstall(
                   : speed >= 1024
                   ? ' · ${(speed / 1024).toStringAsFixed(0)} KB/s'
                   : '';
-              final ratio = total > 0 ? received / total : null;
+              final ratio = total > 0
+                  ? (received / total).clamp(0.0, 1.0)
+                  : null;
               return Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -2276,9 +2298,9 @@ class _LatencyPill extends StatelessWidget {
     final color = switch (info?.status) {
       LatencyStatus.ok when stale => _muted(context),
       LatencyStatus.ok =>
-        info!.ms! < 80
+        (info!.ms ?? 9999) < 80
             ? _greenOf(context)
-            : info.ms! < 150
+            : (info.ms ?? 9999) < 150
             ? _amberOf(context)
             : _redOf(context),
       LatencyStatus.timeout || LatencyStatus.interfaceDown => _redOf(context),

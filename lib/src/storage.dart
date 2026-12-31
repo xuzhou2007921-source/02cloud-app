@@ -128,6 +128,7 @@ class Storage {
       'clash_secret_plain',
       'resume_after_update',
       'me_cache',
+      'latency_cache',
     ]) {
       await _prefs?.remove(k);
     }
@@ -381,19 +382,37 @@ class Storage {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return {};
-      return {
-        for (final e in decoded.entries)
-          if (e.value is Map)
-            e.key.toString(): (
-              ms: ((e.value as Map)['ms'] as num?)?.toInt(),
-              at: ((e.value as Map)['at'] as num?)?.toInt() ?? 0,
-              ok: (e.value as Map)['ok'] == true,
-            ),
+      int? asInt(Object? v) => switch (v) {
+        num n => n.toInt(),
+        String s => int.tryParse(s.trim()),
+        _ => null,
       };
+      // 308: prune undated / ancient / future / malformed entries
+      // on read so stale results cannot resurrect forever.
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final cutoff = now - const Duration(days: 7).inMilliseconds;
+      final out = <String, ({int? ms, int at, bool ok})>{};
+      for (final e in decoded.entries) {
+        if (e.value is! Map) continue;
+        final m = e.value as Map;
+        final at = asInt(m['at']) ?? 0;
+        if (at < cutoff || at > now + 86400000) continue;
+        final ms = asInt(m['ms']);
+        out[e.key.toString()] = (
+          ms: ms != null && ms > 0 ? ms : null,
+          at: at,
+          ok: m['ok'] == true && ms != null && ms > 0,
+        );
+      }
+      return out;
     } catch (_) {
       return {};
     }
   }
+
+  /// 308: latency results belong to an account's node list; clear
+  /// them on logout / account switch.
+  Future<void> clearLatencyCache() async => _prefs?.remove('latency_cache');
 
   Future<void> saveLatencyCache(
     Map<String, ({int? ms, int at, bool ok})> cache,

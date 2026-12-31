@@ -126,7 +126,11 @@ class PortalApi {
     final name = _asString(user['username']);
     return LoginResult(
       token: token,
-      tokenExpiresAt: (d['token_expires_at'] as num?)?.toInt() ?? 0,
+      tokenExpiresAt: switch (d['token_expires_at']) {
+        num n => n.toInt(),
+        String v => int.tryParse(v.trim()) ?? 0,
+        _ => 0,
+      },
       username: name.isNotEmpty ? name : fallbackName,
       isAdmin: user['is_admin'] == true,
       siteName: _asString(d['site_name'], '02 云'),

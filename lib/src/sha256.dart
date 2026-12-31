@@ -86,10 +86,28 @@ class Sha256 {
 
   void add(List<int> data) {
     _total += data.length;
-    _buf.addAll(data);
-    while (_buf.length >= 64) {
-      _block(_h, _buf.sublist(0, 64));
-      _buf.removeRange(0, 64);
+    // 308: process blocks by offset instead of removeRange(0, 64)
+    // on a megabyte buffer — the old version was O(n^2) and took
+    // ~22s per MiB, so verifying an update package (and now each
+    // resumed chunk) effectively hung.
+    var offset = 0;
+    if (_buf.isNotEmpty) {
+      final take = data.length < 64 - _buf.length
+          ? data.length
+          : 64 - _buf.length;
+      _buf.addAll(data.sublist(0, take));
+      offset = take;
+      if (_buf.length == 64) {
+        _block(_h, _buf);
+        _buf.clear();
+      }
+    }
+    while (data.length - offset >= 64) {
+      _block(_h, data.sublist(offset, offset + 64));
+      offset += 64;
+    }
+    if (offset < data.length) {
+      _buf.addAll(data.sublist(offset));
     }
   }
 

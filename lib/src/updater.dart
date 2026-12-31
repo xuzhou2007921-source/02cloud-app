@@ -32,8 +32,7 @@ class UpdateDownloadCancel {
     }
   }
 
-  void removeListener(void Function() listener) =>
-      _listeners.remove(listener);
+  void removeListener(void Function() listener) => _listeners.remove(listener);
   void cancel() {
     if (_cancelled) return;
     _cancelled = true;
@@ -198,6 +197,7 @@ class Updater {
       }
       return await _downloadMultiSource(
         client,
+        closeClientOnAbort: clientOverride == null,
         token: token,
         update: update,
         file: file,
@@ -246,6 +246,7 @@ class Updater {
 
   static Future<File> _downloadMultiSource(
     http.Client client, {
+    bool closeClientOnAbort = false,
     required String token,
     required ClientUpdate update,
     required File file,
@@ -255,33 +256,69 @@ class Updater {
     await _preflightAuth(client, token, update, cancel);
     final total = update.size;
     final chunkCount = (total + chunkSize - 1) ~/ chunkSize;
-    int chunkLength(int i) =>
-        math.min(chunkSize, total - i * chunkSize);
+    int chunkLength(int i) => math.min(chunkSize, total - i * chunkSize);
     final partFile = File('${file.path}.part');
     final metaFile = File('${file.path}.part.json');
 
     // Resume state: which chunks are already on disk. Only trusted
-    // when version/build/hash/size all match this update.
+    // when version/build/hash/size all match this update AND each
+    // completed chunk's own SHA-256 (308) verifies against the
+    // bytes on disk — a corrupted/tampered partial chunk is
+    // re-downloaded instead of poisoning the assembled file.
     var completed = List<bool>.filled(chunkCount, false);
+    var chunkHashes = List<String?>.filled(chunkCount, null);
     try {
       if (await partFile.exists() &&
           await partFile.length() == total &&
           await metaFile.exists()) {
-        final meta =
-            jsonDecode(await metaFile.readAsString())
-                as Map<String, dynamic>;
-        final chunks = (meta['chunks'] as List?)?.cast<bool>();
+        final decodedMeta = jsonDecode(await metaFile.readAsString());
+        final meta = decodedMeta is Map
+            ? decodedMeta.cast<String, dynamic>()
+            : const <String, dynamic>{};
+        final chunksRaw = meta['chunks'];
+        final hashesRaw = meta['chunk_sha256'];
+        final chunks = chunksRaw is List
+            ? chunksRaw.map((e) => e == true).toList()
+            : null;
+        final hashes = hashesRaw is List
+            ? hashesRaw.map((e) => e is String ? e : null).toList()
+            : null;
         if (meta['sha256'] == update.sha256 &&
             meta['size'] == total &&
             meta['version'] == update.version &&
             meta['build'] == (update.buildCode ?? 0) &&
             chunks != null &&
-            chunks.length == chunkCount) {
+            chunks.length == chunkCount &&
+            hashes != null &&
+            hashes.length == chunkCount) {
           completed = chunks;
+          chunkHashes = hashes;
+          // Verify each claimed chunk block by block.
+          final verifyRaf = await partFile.open();
+          try {
+            for (var i = 0; i < chunkCount; i++) {
+              if (!completed[i]) continue;
+              final expected = chunkHashes[i];
+              if (expected == null || expected.length != 64) {
+                completed[i] = false;
+                continue;
+              }
+              await verifyRaf.setPosition(i * chunkSize);
+              final bytes = await verifyRaf.read(chunkLength(i));
+              if (bytes.length != chunkLength(i) ||
+                  (Sha256()..add(bytes)).digestHex() != expected) {
+                completed[i] = false;
+                chunkHashes[i] = null;
+              }
+            }
+          } finally {
+            await verifyRaf.close();
+          }
         }
       }
     } catch (_) {
       completed = List<bool>.filled(chunkCount, false);
+      chunkHashes = List<String?>.filled(chunkCount, null);
     }
 
     // Append mode: writeOnly would truncate the partial file and
@@ -292,6 +329,7 @@ class Updater {
       if (await raf.length() != total) {
         await raf.truncate(total);
         completed = List<bool>.filled(chunkCount, false);
+        chunkHashes = List<String?>.filled(chunkCount, null);
       }
       var completedBytes = 0;
       for (var i = 0; i < chunkCount; i++) {
@@ -315,6 +353,7 @@ class Updater {
           'version': update.version,
           'build': update.buildCode ?? 0,
           'chunks': completed,
+          'chunk_sha256': chunkHashes,
         }),
       );
       await saveMeta();
@@ -327,8 +366,11 @@ class Updater {
           await raf.setPosition(index * chunkSize);
           await raf.writeFrom(bytes);
           await raf.flush();
+          // Idempotent: a retry after saveMeta failed must not
+          // double-count progress bytes.
+          if (!completed[index]) completedBytes += bytes.length;
           completed[index] = true;
-          completedBytes += bytes.length;
+          chunkHashes[index] = (Sha256()..add(bytes)).digestHex();
           inflight.remove(index);
           await saveMeta();
           report();
@@ -338,11 +380,25 @@ class Updater {
       }
 
       final sources = [
-        for (final s in downloadSources(update)) _Source(s.name, s.uri, s.useToken),
+        for (final s in downloadSources(update))
+          _Source(s.name, s.uri, s.useToken),
       ];
       var nextChunk = 0;
       var aborted = false;
       PortalException? failure;
+      // 308: first worker failure short-circuits the rest —
+      // in-flight chunk streams are cancelled immediately instead
+      // of running to their own timeouts/retries.
+      final abortSignal = UpdateDownloadCancel();
+      void abortAll(PortalException e) {
+        if (!aborted) {
+          aborted = true;
+          failure ??= e;
+          abortSignal.cancel();
+          // Break requests still waiting for headers too.
+          if (closeClientOnAbort) client.close();
+        }
+      }
 
       Future<List<int>> fetchChunk(_Source source, int index) async {
         final start = index * chunkSize;
@@ -425,10 +481,12 @@ class Updater {
               cancelOnError: true,
             );
         cancel?.addListener(onCancel);
+        abortSignal.addListener(onCancel);
         try {
           await done.future;
         } finally {
           cancel?.removeListener(onCancel);
+          abortSignal.removeListener(onCancel);
           await sub.cancel();
         }
         if (buffer.length != length) {
@@ -445,7 +503,7 @@ class Updater {
           if (nextChunk >= chunkCount) return;
           final index = nextChunk++;
           var done = false;
-          for (var attempt = 0; attempt < 6 && !done; attempt++) {
+          for (var attempt = 0; attempt < 6 && !done && !aborted; attempt++) {
             // Rotate sources per attempt, skipping dead ones, so a
             // failing source's chunk lands on another source.
             _Source? source;
@@ -462,10 +520,12 @@ class Updater {
               final bytes = await fetchChunk(source, index);
               await writeChunk(index, bytes);
               done = true;
-            } on PortalException {
+            } on PortalException catch (e) {
+              abortAll(e);
               rethrow;
             } catch (e) {
               inflight.remove(index);
+              if (aborted) throw failure!;
               if (cancel?.cancelled ?? false) {
                 throw PortalException('已取消下载');
               }
@@ -476,29 +536,24 @@ class Updater {
               }
             }
           }
-          if (!done) {
-            aborted = true;
-            failure ??= PortalException(
-              '下载失败，请检查网络后重新点更新（已下载的部分会保留，下次接着下）',
-            );
+          if (!done && !aborted) {
+            abortAll(PortalException('下载失败，请检查网络后重新点更新（已下载的部分会保留，下次接着下）'));
             throw failure!;
           }
+          if (!done && aborted) throw failure!;
         }
       }
 
       final workers = math.min(workerCount, chunkCount);
       try {
-        await Future.wait([
-          for (var i = 0; i < workers; i++) worker(i),
-        ]);
+        await Future.wait([for (var i = 0; i < workers; i++) worker(i)]);
       } on PortalException {
         rethrow;
       } catch (_) {
         if (cancel?.cancelled ?? false) {
           throw PortalException('已取消下载');
         }
-        throw failure ??
-            PortalException('下载失败，请检查网络后重新点更新');
+        throw failure ?? PortalException('下载失败，请检查网络后重新点更新');
       }
       if (cancel?.cancelled ?? false) {
         throw PortalException('已取消下载');
@@ -769,7 +824,6 @@ class Updater {
     ], mode: ProcessStartMode.detached);
   }
 }
-
 
 /// One download source for the multi-source updater. [dead] is set
 /// on 404 (e.g. the Android APK not yet on GitHub Releases) so

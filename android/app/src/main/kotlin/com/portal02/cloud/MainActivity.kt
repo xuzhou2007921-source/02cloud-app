@@ -36,6 +36,7 @@ class MainActivity : FlutterActivity() {
                         if (config.isNullOrEmpty()) {
                             result.error("bad_config", "配置为空", null)
                         } else {
+                            rotateCoreLogIfStopped()
                             val intent = Intent(this, CloudVpnService::class.java)
                                 .setAction(CloudVpnService.ACTION_START)
                                 .putExtra(CloudVpnService.EXTRA_CONFIG, config)
@@ -46,11 +47,31 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "stop" -> {
-                        val intent = Intent(this, CloudVpnService::class.java)
-                            .setAction(CloudVpnService.ACTION_STOP)
                         CoreLog.init(this)
-                        CoreLog.i("[trace] stop intent received in activity")
-                        startService(intent)
+                        CoreLog.i("[trace] stop received in activity")
+                        // 308: call the running service instance
+                        // directly. startService() from the
+                        // background can throw / be silently
+                        // dropped on modern Android, leaving the
+                        // VPN up with no error anywhere.
+                        val service = CloudVpnService.instance
+                        if (service != null) {
+                            service.requestStopFromApp()
+                        } else {
+                            // No service instance: nothing is
+                            // running; clear restore state so a
+                            // sticky/boot restart cannot revive it.
+                            VpnState.clearConfig(this)
+                            VpnState.set("stopped")
+                            CoreLog.i("[trace] stop: no service instance, already stopped")
+                        }
+                        result.success(null)
+                    }
+                    "cancelPrepare" -> {
+                        // 308: Dart prepare timed out; drop the
+                        // pending result so a late consent answer
+                        // completes nothing and dialogs don't stack.
+                        pendingVpnResult = null
                         result.success(null)
                     }
                     "clearConfig" -> {
@@ -79,8 +100,13 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "stopProbeCore" -> {
-                        Thread { ProbeCore.stop() }.start()
-                        result.success(null)
+                        // 308: synchronous wait — Dart must know
+                        // the probe core/ports are really gone
+                        // before freeing the operation lock.
+                        Thread {
+                            ProbeCore.stop()
+                            runOnUiThread { result.success(null) }
+                        }.start()
                     }
                     "refreshInterface" -> {
                         CloudVpnService.instance
@@ -93,8 +119,13 @@ class MainActivity : FlutterActivity() {
                         val coreFile = java.io.File(filesDir, "sing-box-core.log")
                         val coreTail = try {
                             if (coreFile.exists()) {
+                                // 308: bounded tail read, never
+                                // the whole (unbounded) core log.
                                 CoreLog.sanitize(
-                                    coreFile.readLines().takeLast(1500)
+                                    String(
+                                        CoreLog.readTailBytes(coreFile, 512 * 1024),
+                                        Charsets.UTF_8
+                                    ).lines().takeLast(1500)
                                         .joinToString("\n")
                                 )
                             } else ""
@@ -233,14 +264,18 @@ class MainActivity : FlutterActivity() {
         // ROMs; Dart requests it after a successful connect.
         CoreLog.init(this)
         CoreLog.i("[trace] prepare start")
+        if (pendingVpnResult != null) {
+            // 308: a consent dialog is already up; never stack a
+            // second one or overwrite the pending result.
+            CoreLog.i("[trace] prepare already pending, not stacking dialog")
+            result.success(false)
+            return
+        }
         val intent = VpnService.prepare(this)
         if (intent == null) {
             CoreLog.i("[trace] prepare already granted")
             result.success(true)
         } else {
-            // Never overwrite a pending result: the earlier caller
-            // would hang forever holding the operation lock.
-            pendingVpnResult?.success(false)
             pendingVpnResult = result
             CoreLog.i("[trace] prepare consent dialog shown")
             @Suppress("DEPRECATION")
@@ -249,15 +284,41 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            ActivityCompat.requestPermissions(
-                this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002
-            )
+            ) == PackageManager.PERMISSION_GRANTED
+        ) return
+        // 308: ask once ever and remember — re-asking after every
+        // healthy connect nags users who already declined.
+        val prefs = getSharedPreferences("vpn_state", MODE_PRIVATE)
+        if (prefs.getBoolean("notif_permission_requested", false)) return
+        prefs.edit().putBoolean("notif_permission_requested", true).apply()
+        ActivityCompat.requestPermissions(
+            this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1002
+        )
+    }
+
+    /** Cap sing-box-core.log (308): rotate before a fresh start
+     *  while the core is stopped, keeping the last 1 MiB. */
+    private fun rotateCoreLogIfStopped() {
+        try {
+            if (VpnState.state == "running" || VpnState.state == "starting") return
+            val f = java.io.File(filesDir, "sing-box-core.log")
+            if (f.exists() && f.length() > 4 * 1024 * 1024) {
+                val tail = CoreLog.readTailBytes(f, 1024 * 1024)
+                f.writeBytes(tail)
+                CoreLog.i("[trace] sing-box core log rotated")
+            }
+        } catch (_: Exception) {
         }
+    }
+
+    override fun onDestroy() {
+        // 308: never leak a pending prepare result.
+        pendingVpnResult?.success(false)
+        pendingVpnResult = null
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")

@@ -85,7 +85,6 @@ abstract class ProxyCore {
 
   /// Last start/runtime error, sanitized; null when none.
   Future<String?> lastError();
-
 }
 
 /// Android-only extras (307), kept off [ProxyCore] so Windows and
@@ -107,6 +106,12 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
 
   CoreState _state = CoreState.stopped;
   final _controller = StreamController<CoreState>.broadcast();
+  // 308: refreshState race guard — a slow native read must never
+  // overwrite a newer state that arrived via the event stream
+  // while the read was in flight, nor an even newer refresh.
+  int _eventSeq = 0;
+  int _refreshSeq = 0;
+  Future<bool>? _prepareInFlight;
 
   AndroidCore() {
     _events.receiveBroadcastStream().listen((e) {
@@ -123,6 +128,10 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
   }
 
   void _set(CoreState s) {
+    _eventSeq++;
+    // 308: same-state repeats are not re-emitted, so listeners do
+    // not reset watchdog/polling timers on duplicate reports.
+    if (s == _state) return;
     _state = s;
     _controller.add(s);
   }
@@ -145,8 +154,13 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
 
   @override
   Future<void> refreshState() async {
+    final seq = ++_refreshSeq;
+    final eventSeqAtStart = _eventSeq;
     try {
       final s = await _method.invokeMethod<String>('state');
+      // Discard when a newer refresh started, or any state event
+      // arrived while reading: both are fresher than this read.
+      if (seq != _refreshSeq || eventSeqAtStart != _eventSeq) return;
       _set(switch (s) {
         'starting' => CoreState.starting,
         'running' => CoreState.running,
@@ -170,7 +184,19 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
   /// 307: bounded wait — a swallowed consent result must not hang
   /// the connect forever holding the operation lock.
   @override
-  Future<bool> prepare() async {
+  Future<bool> prepare() {
+    // 308: concurrent prepare calls share one consent dialog.
+    final existing = _prepareInFlight;
+    if (existing != null) return existing;
+    late final Future<bool> fut;
+    fut = _prepareInner().whenComplete(() {
+      if (identical(_prepareInFlight, fut)) _prepareInFlight = null;
+    });
+    _prepareInFlight = fut;
+    return fut;
+  }
+
+  Future<bool> _prepareInner() async {
     try {
       return await _method
               .invokeMethod<bool>('prepareVpn')
@@ -178,6 +204,12 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
           false;
     } on TimeoutException {
       await trace('prepare timeout after 60s');
+      // 308: clear the native pending result so a late consent
+      // answer cannot complete a future nobody waits on, and the
+      // next prepare can show the dialog again (no stacking).
+      try {
+        await _method.invokeMethod('cancelPrepare');
+      } catch (_) {}
       return false;
     }
   }
@@ -248,12 +280,15 @@ class AndroidCore implements ProxyCore, InterfaceRefresher, CoreExtras {
     // fake 'stopped' on timeout — reconcile with native instead.
     await trace('stop intent sent (local state=$_state)');
     if (_state != CoreState.stopped) _set(CoreState.stopping);
-    final stoppedFuture = _controller.stream
-        .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
-        .timeout(
-          const Duration(seconds: 15),
-          onTimeout: () => _state,
-        );
+    // 308: only wait for a stop event when not already stopped —
+    // waiting unconditionally burned the full 15s timeout on an
+    // already-stopped core (no event ever comes).
+    final stoppedFuture =
+        (_state == CoreState.stopped || _state == CoreState.error)
+        ? Future<CoreState>.value(_state)
+        : _controller.stream
+              .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
+              .timeout(const Duration(seconds: 15), onTimeout: () => _state);
     try {
       await _method.invokeMethod('stop');
       await stoppedFuture;
@@ -399,8 +434,13 @@ String sanitizeLog(String raw) {
   // IPv6: bracketed first, then bare (at least two colons). Keep
   // loopback for diagnostics.
   s = s.replaceAllMapped(
-    RegExp(r'\[([0-9a-fA-F:]*:[0-9a-fA-F:.]+)\]'),
+    RegExp(r'\[([0-9a-fA-F:]*:[0-9a-fA-F:.]+)(?:%[^\]]*)?\]'),
     (m) => m[1] == '::1' ? m[0]! : '[***ip***]',
+  );
+  // IPv6 with zone id (fe80::1%wlan0) and IPv4-mapped forms.
+  s = s.replaceAll(
+    RegExp(r'[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,}%[A-Za-z0-9_.-]+'),
+    '***ip***',
   );
   s = s.replaceAllMapped(
     RegExp(
@@ -477,7 +517,6 @@ String truncateLog(String text, {int maxChars = 60000, int maxLines = 800}) {
   return '（日志太长，只保留最后 $maxLines 行以内，前面已省略）\n$out';
 }
 
-
 /// Last diagnostic lines that tail truncation would otherwise drop.
 /// Placed after the export header so a long DNS flood cannot hide them.
 String diagnosticLogSummary(String body) {
@@ -505,7 +544,9 @@ String diagnosticLogSummary(String body) {
     if (line != null) lines.add(line);
   }
   // 307: keep the last 40 full-chain trace lines, not just one.
-  lines.addAll(traces.length > 40 ? traces.sublist(traces.length - 40) : traces);
+  lines.addAll(
+    traces.length > 40 ? traces.sublist(traces.length - 40) : traces,
+  );
   return lines.join('\n');
 }
 
@@ -521,7 +562,8 @@ String foldRepeatedLogLines(String text) {
     }
     final count = j - i;
     final line = lines[i];
-    final foldable = line.contains('no available network interface') ||
+    final foldable =
+        line.contains('no available network interface') ||
         line.toLowerCase().contains('dns');
     if (count > 1 && foldable) {
       out.add('$line （重复 $count 次）');
@@ -719,7 +761,11 @@ class ClashApi {
       final history = p['history'] is List ? p['history'] as List : const [];
       if (history.isNotEmpty && history.last is Map) {
         final last = (history.last as Map).cast<String, dynamic>();
-        final delay = (last['delay'] as num?)?.toInt();
+        final delay = switch (last['delay']) {
+          num n => n.toInt(),
+          String v => int.tryParse(v.trim()),
+          _ => null,
+        };
         latency[name] = (delay == null || delay <= 0) ? null : delay;
         final t = last['time'];
         latencyAt[name] = t is String ? DateTime.tryParse(t) : null;
@@ -772,7 +818,11 @@ class ClashApi {
     final decoded = jsonDecode(utf8.decode(r.bodyBytes));
     if (decoded is! Map) throw CoreException('延迟测试失败');
     return decoded.cast<String, dynamic>().map((k, v) {
-      final d = (v as num?)?.toInt();
+      final d = switch (v) {
+        num n => n.toInt(),
+        String s => int.tryParse(s.trim()),
+        _ => null,
+      };
       return MapEntry(k, (d == null || d <= 0) ? null : d);
     });
   }
@@ -835,9 +885,14 @@ class ClashApi {
     final decoded = jsonDecode(utf8.decode(r.bodyBytes));
     if (decoded is! Map) throw CoreException('流量读不到');
     final data = decoded.cast<String, dynamic>();
+    int totalOf(Object? v) => switch (v) {
+      num n => n.toInt(),
+      String s => int.tryParse(s.trim()) ?? 0,
+      _ => 0,
+    };
     return (
-      up: (data['uploadTotal'] as num?)?.toInt() ?? 0,
-      down: (data['downloadTotal'] as num?)?.toInt() ?? 0,
+      up: totalOf(data['uploadTotal']),
+      down: totalOf(data['downloadTotal']),
     );
   }
 }

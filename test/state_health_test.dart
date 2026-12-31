@@ -259,17 +259,16 @@ void main() {
   // Linux silently takes the plaintext path.
   TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       .setMockMethodCallHandler(
-    const MethodChannel('com.portal02.cloud/secure'),
-    (call) async {
-      final value = (call.arguments as Map)['value'] as String;
-      return switch (call.method) {
-        'encrypt' => 'enc:$value',
-        'decrypt' =>
-          value.startsWith('enc:') ? value.substring(4) : null,
-        _ => null,
-      };
-    },
-  );
+        const MethodChannel('com.portal02.cloud/secure'),
+        (call) async {
+          final value = (call.arguments as Map)['value'] as String;
+          return switch (call.method) {
+            'encrypt' => 'enc:$value',
+            'decrypt' => value.startsWith('enc:') ? value.substring(4) : null,
+            _ => null,
+          };
+        },
+      );
 
   group('latency label / node signature (pure)', () {
     test('never claims 测速中 when no test is running', () {
@@ -415,7 +414,7 @@ void main() {
       expect(await emptyApi.config('tok'), isEmpty);
     });
 
-    test('me type error becomes PortalException, not TypeError', () async {
+    test('me wrong-typed fields degrade tolerantly (308)', () async {
       final api = PortalApi(
         MockClient(
           (req) async => http.Response(
@@ -427,7 +426,8 @@ void main() {
           ),
         ),
       );
-      expect(() => api.me('tok'), throwsA(isA<PortalException>()));
+      final me = await api.me('tok');
+      expect(me.traffic.up, 0);
     });
   });
 
@@ -486,9 +486,17 @@ void main() {
       final m = await makeState(core: core, clash: clash);
       await m.state.init();
       await m.state.connect();
-      // 307: first cold probe gets grace (checking, no heal yet).
+      // 308: 90s grace window (checking, no heal yet) — repeated
+      // probes inside the window still do not judge/heal.
       expect(m.state.health, HealthState.checking);
       expect(core.startCount, 1);
+      await m.state.onAppResumed();
+      expect(m.state.health, HealthState.checking);
+      expect(core.startCount, 1);
+      // Past the window: problem + exactly one auto-heal.
+      m.state.debugSetCoreStartedAt(
+        DateTime.now().subtract(const Duration(seconds: 120)),
+      );
       await m.state.onAppResumed();
       expect(m.state.health, HealthState.problem);
       expect(core.startCount, 2); // initial + one auto-heal

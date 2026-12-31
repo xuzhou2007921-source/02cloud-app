@@ -59,9 +59,14 @@ class WindowsCore implements ProxyCore {
   String? _ourProxyServer;
 
   void _set(CoreState s) {
+    // 308: same-state repeats are not re-emitted (watchdog/timer
+    // resets in listeners), matching AndroidCore.
+    if (s == _state) return;
     _state = s;
     _controller.add(s);
   }
+
+  int _logBytesSinceRotateCheck = 0;
 
   @override
   Stream<CoreState> get stateStream => _controller.stream;
@@ -125,6 +130,9 @@ class WindowsCore implements ProxyCore {
     required String clashSecret,
   }) async {
     if (_state == CoreState.running || _state == CoreState.starting) return;
+    if (_state == CoreState.stopping) {
+      throw CoreException('上一个连接还没停干净，请稍等再连接');
+    }
     fellBackToSystemProxy = false;
     _set(CoreState.starting);
     _lastError = null;
@@ -329,13 +337,21 @@ class WindowsCore implements ProxyCore {
     // Restore the system proxy first so apps never point at a dead
     // local core, even briefly.
     await _restoreSystemProxy();
-    await _stopCoreProcesses();
+    final stopped = await _stopCoreProcesses();
+    if (!stopped) {
+      // 308: never fake stopped while an elevated core is still
+      // alive; AppState reads the native state and says so.
+      _lastError = '连接还没停干净，请再点一次断开';
+      throw CoreException(_lastError!);
+    }
     await _deleteRuntimeFiles();
     _activeKind = null;
     _set(CoreState.stopped);
   }
 
-  Future<void> _stopCoreProcesses() async {
+  /// Returns false when a core/helper process is still alive
+  /// after every stop attempt (elevated core we cannot kill).
+  Future<bool> _stopCoreProcesses() async {
     if (_helperPid != null) {
       // Ask the helper to stop sing-box gracefully (Ctrl+Break). This
       // is the only reliable path for an elevated core.
@@ -357,10 +373,32 @@ class WindowsCore implements ProxyCore {
       _helperProcess?.kill();
     }
     _coreProcess?.kill();
+    // Verify death instead of assuming it (308).
+    var alive = false;
+    final corePid = _corePid;
+    final helperPid = _helperPid;
+    if (_coreProcess != null) {
+      alive = !_coreExited;
+      if (alive) {
+        try {
+          await _coreProcess!.exitCode.timeout(const Duration(seconds: 2));
+          alive = false;
+        } catch (_) {}
+      }
+    } else if (corePid != null) {
+      alive = await WindowsPlatform.instance.isProcessAlive(corePid);
+    }
+    if (!alive && helperPid != null && _helperProcess == null) {
+      // Helper may linger briefly after the core dies; only the
+      // core holding TUN/ports matters for a truthful stop.
+      alive = false;
+    }
+    if (alive) return false;
     _coreProcess = null;
     _helperProcess = null;
     _helperPid = null;
     _corePid = null;
+    return true;
   }
 
   Future<void> _cleanupAfterFailure() async {
@@ -389,34 +427,45 @@ class WindowsCore implements ProxyCore {
   Future<void> clearPersistedConfig() => _deleteRuntimeFiles();
 
   /// Watch for unexpected core death while running.
+  bool _monitorBusy = false;
+
   void _startMonitor() {
     _monitor?.cancel();
     _monitor = Timer.periodic(const Duration(seconds: 2), (_) async {
-      if (_state != CoreState.running) return;
-      var alive = !_coreExited;
-      if (alive && _helperProcess == null && _coreProcess == null) {
-        // Elevated helper mode: liveness via pid checks.
-        final cp = _corePid ??= await _readPidFile();
-        if (cp != null) {
-          alive = await WindowsPlatform.instance.isProcessAlive(cp);
-        } else if (_helperPid != null) {
-          alive = await WindowsPlatform.instance.isProcessAlive(_helperPid!);
-        }
-      }
-      if (!alive && _state == CoreState.running) {
-        _monitor?.cancel();
-        _lastError = await _failureMessage('连接意外断开了');
-        _appendLog('core exited unexpectedly');
-        await _restoreSystemProxy();
-        await _deleteRuntimeFiles();
-        _coreProcess = null;
-        _helperProcess = null;
-        _helperPid = null;
-        _corePid = null;
-        _activeKind = null;
-        _set(CoreState.error);
+      if (_state != CoreState.running || _monitorBusy) return;
+      _monitorBusy = true;
+      try {
+        await _monitorTick();
+      } finally {
+        _monitorBusy = false;
       }
     });
+  }
+
+  Future<void> _monitorTick() async {
+    var alive = !_coreExited;
+    if (alive && _helperProcess == null && _coreProcess == null) {
+      // Elevated helper mode: liveness via pid checks.
+      final cp = _corePid ??= await _readPidFile();
+      if (cp != null) {
+        alive = await WindowsPlatform.instance.isProcessAlive(cp);
+      } else if (_helperPid != null) {
+        alive = await WindowsPlatform.instance.isProcessAlive(_helperPid!);
+      }
+    }
+    if (!alive && _state == CoreState.running) {
+      _monitor?.cancel();
+      _lastError = await _failureMessage('连接意外断开了');
+      _appendLog('core exited unexpectedly');
+      await _restoreSystemProxy();
+      await _deleteRuntimeFiles();
+      _coreProcess = null;
+      _helperProcess = null;
+      _helperPid = null;
+      _corePid = null;
+      _activeKind = null;
+      _set(CoreState.error);
+    }
   }
 
   // ------------------------------------------------------- system proxy
@@ -593,6 +642,13 @@ class WindowsCore implements ProxyCore {
           utf8.decode(data, allowMalformed: true),
           mode: FileMode.append,
         );
+        // 308: enforce the log cap during the run too, not only
+        // at start — a chatty core could grow the file unbounded.
+        _logBytesSinceRotateCheck += data.length;
+        if (_logBytesSinceRotateCheck > 256 * 1024) {
+          _logBytesSinceRotateCheck = 0;
+          unawaited(_rotateLog());
+        }
       } catch (_) {}
     }
 
@@ -609,11 +665,25 @@ class WindowsCore implements ProxyCore {
     } catch (_) {}
   }
 
+  /// Read only the last [maxBytes] of the log file (308: never
+  /// load the whole file into memory).
+  Future<List<int>> _readLogTailBytes(int maxBytes) async {
+    final raf = await _logFile.open();
+    try {
+      final len = await raf.length();
+      final start = len > maxBytes ? len - maxBytes : 0;
+      await raf.setPosition(start);
+      return await raf.read(len - start);
+    } finally {
+      await raf.close();
+    }
+  }
+
   Future<void> _rotateLog() async {
     try {
       if (await _logFile.exists() && await _logFile.length() > 512 * 1024) {
-        final bytes = await _logFile.readAsBytes();
-        await _logFile.writeAsBytes(bytes.sublist(bytes.length - 128 * 1024));
+        final tail = await _readLogTailBytes(128 * 1024);
+        await _logFile.writeAsBytes(tail, flush: true);
       }
     } catch (_) {}
   }
@@ -621,9 +691,8 @@ class WindowsCore implements ProxyCore {
   Future<String> _logTail({int lines = 200}) async {
     try {
       if (!await _logFile.exists()) return '';
-      final bytes = await _logFile.readAsBytes();
-      final start = bytes.length > 64 * 1024 ? bytes.length - 64 * 1024 : 0;
-      final text = utf8.decode(bytes.sublist(start), allowMalformed: true);
+      final bytes = await _readLogTailBytes(64 * 1024);
+      final text = utf8.decode(bytes, allowMalformed: true);
       final all = text.split('\n');
       return all.length <= lines
           ? text

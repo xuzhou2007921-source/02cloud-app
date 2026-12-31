@@ -42,6 +42,21 @@ bool connectWatchdogShouldFire({
     health == HealthState.connecting ||
     health == HealthState.checking;
 
+/// 308: first-verdict grace is a TIME WINDOW, not a one-shot: for
+/// 90s after the core starts, a never-yet-healthy connection stays
+/// in checking instead of being judged problem / auto-reconnected
+/// on the second probe (307 consumed the grace on the first probe
+/// and judged ~15s later, still inside the warm-up window).
+bool firstProbeGraceActive({
+  required DateTime? startedAt,
+  required DateTime now,
+  required bool everHealthyThisCore,
+}) =>
+    !everHealthyThisCore &&
+    startedAt != null &&
+    !now.isBefore(startedAt) &&
+    now.difference(startedAt) < const Duration(seconds: 90);
+
 /// Per-node latency state. The UI must never show 测速中 unless a
 /// test is actually running, nor a red dot for "not tested yet".
 enum LatencyStatus { untested, testing, ok, timeout, interfaceDown }
@@ -67,7 +82,7 @@ String latencyLabel(LatencyInfo? info, {required bool testing}) {
     return '测速中…';
   }
   return switch (info?.status) {
-    LatencyStatus.ok => '${info!.ms} ms',
+    LatencyStatus.ok => info!.ms == null ? '未测速' : '${info.ms} ms',
     LatencyStatus.timeout => '连不上',
     LatencyStatus.interfaceDown => '连接异常',
     LatencyStatus.testing => testing ? '测速中…' : '未测速',
@@ -216,11 +231,43 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// never race each other (P1-16). Rejected attempts get feedback.
   bool _opBusy = false;
 
+  /// 308: every acquire takes a new operation id and every release
+  /// goes through [_releaseOp], which drains (or expires) a queued
+  /// disconnect. 307 had release points that never drained, so a
+  /// queued disconnect could linger and fire after a later,
+  /// unrelated operation — or never fire at all.
+  int _opId = 0;
+  String _opKind = '';
+
+  bool _acquireOp(String kind) {
+    if (_opBusy) return false;
+    _opBusy = true;
+    _opId++;
+    _opKind = kind;
+    return true;
+  }
+
+  void _releaseOp() {
+    _opBusy = false;
+    _opKind = '';
+    if (!_disposed) notifyListeners();
+    unawaited(_drainQueuedDisconnect());
+  }
+
   /// 307: disconnect requested while an operation holds the lock.
-  /// Honored as soon as the lock frees instead of being swallowed.
+  /// Honored as soon as THAT operation frees the lock (308:
+  /// generation-checked, so a stale queue can never fire late).
   bool _queuedDisconnect = false;
+  int _queuedDisconnectOpId = -1;
+  int _queuedDisconnectSessionGen = -1;
+
+  void _queueDisconnect() {
+    _queuedDisconnect = true;
+    _queuedDisconnectOpId = _opId;
+    _queuedDisconnectSessionGen = _sessionGen;
+  }
+
   DateTime? _lastRefreshOkAt;
-  int _firstProbeGraceGen = -1;
   int _healthyGen = -1;
   ({int up, int down})? _lastTrafficSample;
   DateTime? _lastTrafficAt;
@@ -242,6 +289,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// Logout requested while an operation holds the lock: the
   /// in-flight connect must not leave a tunnel behind (P1-2).
   bool _logoutPending = false;
+
+  /// 308: _authenticate mutex (double Enter / double tap).
+  bool _authInFlight = false;
 
   /// Bumped on every logout. A connect that started under an older
   /// session generation must abort instead of bringing the tunnel
@@ -290,6 +340,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void poke() => notifyListeners();
+
+  /// Test hook: pretend the core started at [t] (grace window).
+  @visibleForTesting
+  void debugSetCoreStartedAt(DateTime t) => _lastCoreStartedAt = t;
 
   /// 307 full-chain trace into the persistent native log.
   /// Never pass secrets or node addresses.
@@ -538,9 +592,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (limit == null) return;
     _connectWatchdogTimer = Timer(limit, () {
       if (_disposed) return;
+      // 308: wedged stopping is judged too, even though health
+      // still says healthy from before the disconnect.
+      if (coreState == CoreState.stopping) {
+        health = HealthState.problem;
+        healthMessage = '断开卡住了，请再点一次断开';
+        notifyListeners();
+        return;
+      }
       if (health == HealthState.healthy ||
           health == HealthState.disconnected ||
           health == HealthState.problem) {
+        return;
+      }
+      // 308: inside the 90s first-probe grace window the watchdog
+      // re-arms instead of judging problem at 60s.
+      if (firstProbeGraceActive(
+        startedAt: _lastCoreStartedAt,
+        now: DateTime.now(),
+        everHealthyThisCore: _healthyGen == _coreGen,
+      )) {
+        _armConnectWatchdog();
         return;
       }
       if (connectWatchdogShouldFire(
@@ -557,6 +629,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   void _onCoreState(CoreState s) {
     final was = coreState;
     coreState = s;
+    if (s == was) {
+      // 308: duplicate state must not reset the connect watchdog
+      // or restart polling timers. Only make sure polling exists
+      // for a core that was already running at init (takeover).
+      if (s == CoreState.running && _trafficTimer == null) {
+        _startPolling();
+      }
+      return;
+    }
     if (s != was &&
         (s == CoreState.starting ||
             s == CoreState.stopped ||
@@ -590,6 +671,13 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     } else if (s == CoreState.starting) {
       health = HealthState.connecting;
       healthMessage = null;
+    } else if (s == CoreState.stopping) {
+      // 308: health follows native state while stopping instead
+      // of keeping a stale healthy/problem verdict.
+      healthMessage = '正在断开…';
+      speedBps = (up: 0, down: 0);
+      _lastTrafficSample = null;
+      _lastTrafficAt = null;
     } else if (s == CoreState.stopped) {
       health = HealthState.disconnected;
       healthMessage = null;
@@ -630,6 +718,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// recovered while we were away — P0-2/P0-5).
   Future<void> onAppResumed() async {
     if (_disposed) return;
+    // 308: first traffic sample after backgrounding must not be
+    // averaged over the whole time away.
+    _lastTrafficSample = null;
+    _lastTrafficAt = null;
+    speedBps = (up: 0, down: 0);
     // 307: reconcile with native state first — the local copy can
     // be stale after backgrounding/process restart.
     await _reconcileCoreState();
@@ -687,6 +780,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   );
 
   Future<void> _authenticate(Future<LoginResult> Function() attempt) async {
+    // 308: mutex — double Enter / double tap must not run two
+    // logins racing each other (the second finally cleared busy
+    // while the first was still in flight).
+    if (_authInFlight) return;
+    _authInFlight = true;
     _logoutPending = false;
     busy = true;
     loadError = null;
@@ -707,6 +805,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         nodes = [];
         me = null;
         latencyInfo = {};
+        await storage.clearLatencyCache();
         nodesVerified = false;
         nodesUpdatedAt = null;
         groupSelections = {};
@@ -735,6 +834,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       rethrow;
     } finally {
       busy = false;
+      _authInFlight = false;
       notifyListeners();
     }
   }
@@ -758,14 +858,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _syncCoreState();
       return !connected && !transitioning;
     }
-    _opBusy = true;
+    _acquireOp('disconnect');
     try {
       if (connected || transitioning) {
         await _disconnectInternal();
       }
+    } catch (_) {
+      // Not stopped: the return value below says so truthfully.
     } finally {
-      _opBusy = false;
-      notifyListeners();
+      _releaseOp();
     }
     _syncCoreState();
     return !connected && !transitioning;
@@ -800,6 +901,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     refreshError = null;
     _clash = null;
     _clashSecret = null;
+    _queuedDisconnect = false;
+    await storage.clearLatencyCache();
     await storage.clearLogin();
     await core.clearPersistedConfig();
     if (t != null) unawaited(api.logout(t));
@@ -897,6 +1000,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (configOk && newNodes != null) {
       changed = nodesChanged(nodes, newNodes!);
       nodes = newNodes!;
+      // 308: drop latency entries for nodes that no longer exist
+      // so the persisted cache cannot grow stale entries forever.
+      final liveNames = nodes.map((n) => n.name).toSet();
+      if (latencyInfo.keys.any((k) => !liveNames.contains(k))) {
+        latencyInfo = {
+          for (final e in latencyInfo.entries)
+            if (liveNames.contains(e.key)) e.key: e.value,
+        };
+        unawaited(_saveLatencyCache());
+      }
       nodesVerified = true;
       nodesUpdatedAt = DateTime.now();
       // A group choice naming a node that no longer exists falls
@@ -972,7 +1085,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _deferredNodeReconnectTimer?.cancel();
         _deferredNodeReconnectTimer = Timer(const Duration(seconds: 30), () {
           if (_disposed || !connected || _opBusy || token == null) return;
-          _opBusy = true;
+          _acquireOp('op');
           unawaited(() async {
             try {
               _lastAutoReconnectAt = DateTime.now();
@@ -982,8 +1095,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
               healthMessage = '节点更新后自动重连失败，请点重新连接';
               _emitNotice('节点更新后自动重连失败，请点重新连接');
             } finally {
-              _opBusy = false;
-              notifyListeners();
+              _releaseOp();
             }
           }());
         });
@@ -991,7 +1103,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _emitNotice('正在处理上一次操作，节点更新将在下次连接时生效');
       } else {
         _emitNotice('节点有更新，正在自动重连');
-        _opBusy = true;
+        _acquireOp('op');
         try {
           await _reconnectInternal(reason: '节点有更新');
         } catch (_) {
@@ -999,8 +1111,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           healthMessage = '节点更新后自动重连失败，请点重新连接';
           _emitNotice('节点更新后自动重连失败，请点重新连接');
         } finally {
-          _opBusy = false;
-          notifyListeners();
+          _releaseOp();
         }
       }
     } else if (incomingRules != null) {
@@ -1020,20 +1131,34 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _emitNotice('正在处理上一次操作，请稍等');
       return;
     }
-    _opBusy = true;
+    _acquireOp('op');
     try {
       _autoHealAttempted = false;
       await _connectInternal(refreshFirst: true);
     } finally {
-      _opBusy = false;
-      notifyListeners();
+      _releaseOp();
     }
-    await _drainQueuedDisconnect();
   }
 
+  /// 308: honor a queued disconnect only when it was queued
+  /// against the operation that just released the lock, in the
+  /// same login session, and there is still something to stop.
+  /// Anything else is stale and dropped, never fired late.
   Future<void> _drainQueuedDisconnect() async {
     if (!_queuedDisconnect || _opBusy) return;
+    final opId = _queuedDisconnectOpId;
+    final sessionGen = _queuedDisconnectSessionGen;
     _queuedDisconnect = false;
+    _queuedDisconnectOpId = -1;
+    if (opId != _opId || sessionGen != _sessionGen || _logoutPending) {
+      _trace('queued disconnect expired (stale), dropped');
+      return;
+    }
+    _syncCoreState();
+    if (!connected && !transitioning) {
+      _trace('queued disconnect dropped (already stopped)');
+      return;
+    }
     _trace('queued disconnect honored');
     await disconnect();
   }
@@ -1197,7 +1322,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (sessionStale()) {
       // Logout arrived while connecting: do not leave the tunnel up.
-      await _disconnectInternal();
+      try {
+        await _disconnectInternal();
+      } catch (_) {
+        // Still stopping; logout's disconnectAndWait keeps at it.
+      }
       throw CoreException('正在退出登录，已断开连接');
     }
     health = HealthState.checking;
@@ -1254,29 +1383,56 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> disconnect() async {
+    _syncCoreState();
+    if (coreState == CoreState.stopping || _opKind == 'disconnect') {
+      // 308: already stopping — queueing another disconnect here
+      // left a stale queue that fired after the next connect.
+      _emitNotice('正在断开，请稍等');
+      return;
+    }
     if (_opBusy) {
       // 307: queue it, never swallow a disconnect.
-      _queuedDisconnect = true;
+      _queueDisconnect();
       _trace('disconnect queued (op busy)');
       _emitNotice('正在处理上一次操作，完成后会自动断开');
       return;
     }
-    _opBusy = true;
+    _acquireOp('disconnect');
     try {
       await _disconnectInternal();
+    } on CoreException catch (e) {
+      // 308: stop did not finish — health already reflects the
+      // native state; say so instead of pretending disconnected.
+      _emitNotice(e.message);
     } finally {
-      _opBusy = false;
-      notifyListeners();
+      _releaseOp();
     }
   }
 
+  /// Throws [CoreException] when the core did not actually stop
+  /// (308): callers must not proceed as if disconnected, the
+  /// Clash secret is kept so the still-running core stays
+  /// controllable, and health follows the native state.
   Future<void> _disconnectInternal() async {
     // Note: does not reset _autoHealAttempted — reconnect paths go
     // through here and must not re-arm auto-healing in a loop.
     _trace('disconnect start');
-    await core.stop();
+    try {
+      await core.stop();
+    } catch (_) {
+      // Fall through to the native-state truth check below.
+    }
     await _reconcileCoreState();
     _trace('disconnect done coreState=$coreState');
+    if (connected || transitioning) {
+      health = HealthState.problem;
+      healthMessage = coreState == CoreState.stopping
+          ? '正在断开，还没停干净，请稍等再试'
+          : '断开没完成，连接还在，请再点一次断开';
+      trafficError = true;
+      notifyListeners();
+      throw CoreException(healthMessage!);
+    }
     _clash = null;
     _clashSecret = null;
     await storage.clearClashSecret();
@@ -1306,7 +1462,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _emitNotice('正在断开，请稍等');
       } else {
         // Connecting/starting: queue a disconnect (307).
-        _queuedDisconnect = true;
+        _queueDisconnect();
         _trace('toggle during connect: disconnect queued');
         _emitNotice('连接完成后会自动断开');
       }
@@ -1325,13 +1481,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _emitNotice('正在处理上一次操作，请稍等');
       return;
     }
-    _opBusy = true;
+    _acquireOp('op');
     try {
       _autoHealAttempted = true;
       await _reconnectInternal(reason: '手动重新连接', healInline: false);
     } finally {
-      _opBusy = false;
-      notifyListeners();
+      _releaseOp();
     }
   }
 
@@ -1352,11 +1507,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _emitNotice('需要重新连接，马上会弹出 Windows 授权窗口，请点「是」');
     }
     await _disconnectInternal();
-    // Wait for a clean stop so Android VpnService does not race.
-    if (coreState != CoreState.stopped) {
+    // 308: only proceed once really stopped — connecting over a
+    // half-stopped core raced the VpnService and faked state.
+    if (coreState != CoreState.stopped && coreState != CoreState.error) {
       await core.stateStream
           .firstWhere((s) => s == CoreState.stopped || s == CoreState.error)
-          .timeout(const Duration(seconds: 6), onTimeout: () => coreState);
+          .timeout(const Duration(seconds: 10), onTimeout: () => coreState);
+      _syncCoreState();
+      if (connected || transitioning) {
+        health = HealthState.problem;
+        healthMessage = '上一个连接还没停干净，请先点断开再重新连接';
+        notifyListeners();
+        throw CoreException(healthMessage!);
+      }
     }
     await _connectInternal(refreshFirst: false, healInline: healInline);
     _syncCoreState();
@@ -1401,7 +1564,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       healthMessage = '检测到旧连接已失效，正在自动重新连接';
       notifyListeners();
       if (!_opBusy) {
-        _opBusy = true;
+        _acquireOp('op');
         try {
           _autoHealAttempted = true;
           await _reconnectInternal(reason: '接管失效的旧连接', healInline: false);
@@ -1410,7 +1573,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           healthMessage = '自动重新连接失败，请点重新连接';
           notifyListeners();
         } finally {
-          _opBusy = false;
+          _releaseOp();
         }
       }
     } else {
@@ -1475,12 +1638,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       final prevAt = _lastTrafficAt;
       if (prev != null && prevAt != null) {
         final secs = now.difference(prevAt).inMilliseconds / 1000;
-        if (secs > 0) {
+        // 308: a long gap (backgrounded app, stalled timer) makes
+        // the sample meaningless as a realtime rate — discard it
+        // instead of showing a fake averaged speed.
+        if (secs > 0 && secs <= 10) {
           speedBps = (
             up: ((totals.up - prev.up) / secs).clamp(0, double.infinity),
-            down: ((totals.down - prev.down) / secs)
-                .clamp(0, double.infinity),
+            down: ((totals.down - prev.down) / secs).clamp(0, double.infinity),
           );
+        } else {
+          speedBps = (up: 0, down: 0);
         }
       }
       _lastTrafficSample = totals;
@@ -1488,9 +1655,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       sessionTraffic = totals;
       if (trafficError) trafficError = false;
     } catch (_) {
-      // Keep the last real numbers and mark them unreadable;
-      // never overwrite with a fake 0 B (P0-4).
+      // Keep the last real totals and mark them unreadable; never
+      // overwrite with a fake 0 B (P0-4). 308: realtime speed is
+      // zeroed/marked stale via trafficError, and the sample is
+      // dropped so recovery does not average over the outage.
       trafficError = true;
+      speedBps = (up: 0, down: 0);
+      _lastTrafficSample = null;
+      _lastTrafficAt = null;
     }
     if (!_disposed) notifyListeners();
   }
@@ -1549,6 +1721,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     clashReachable = pingOk;
     if (!pingOk) {
+      // 308: first-probe grace window — a slow-starting core whose
+      // Clash API is not answering yet is not judged dead (and
+      // never whole-core reconnected) inside 90s.
+      if (firstProbeGraceActive(
+        startedAt: _lastCoreStartedAt,
+        now: DateTime.now(),
+        everHealthyThisCore: _healthyGen == gen,
+      )) {
+        health = HealthState.checking;
+        healthMessage = '连接启动有点慢，正在继续检查…';
+        _trace('health first-probe grace (clash not ready)');
+        notifyListeners();
+        return false;
+      }
       trafficError = true;
       health = HealthState.problem;
       healthMessage = '连接出了问题，点重新连接试试';
@@ -1583,7 +1769,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _healthyGen = gen;
       _trace('health healthy');
       // 307: notification permission only after a good connect.
-      if (core is CoreExtras) unawaited((core as CoreExtras).requestNotifications());
+      if (core is CoreExtras) {
+        unawaited((core as CoreExtras).requestNotifications());
+      }
       notifyListeners();
       return true;
     }
@@ -1621,18 +1809,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         }
       }
     }
-    // 307 staged first verdict: a cold first probe (DNS/handshake
-    // still warming) must not judge problem + auto-reconnect at
-    // once. Clash answering means the core is up; stay checking
-    // and let the periodic probe make the next call.
-    final startedAt = _lastCoreStartedAt;
+    // 308 staged first verdict as a time window: for 90s after
+    // start a cold probe (DNS/handshake still warming) must not
+    // judge problem + auto-reconnect. Clash answering means the
+    // core is up; stay checking until the window ends. (307
+    // consumed the grace on the first probe and judged on the
+    // next one, still inside the window.)
     if (pingOk &&
-        _healthyGen != gen &&
-        _firstProbeGraceGen != gen &&
-        startedAt != null &&
-        DateTime.now().difference(startedAt) <
-            const Duration(seconds: 90)) {
-      _firstProbeGraceGen = gen;
+        firstProbeGraceActive(
+          startedAt: _lastCoreStartedAt,
+          now: DateTime.now(),
+          everHealthyThisCore: _healthyGen == gen,
+        )) {
       health = HealthState.checking;
       healthMessage = '节点还在热身，正在继续检查…';
       _trace('health first-probe grace (staying checking)');
@@ -1657,6 +1845,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (_autoHealAttempted || _healing || !connected) return;
     if (_opBusy && !lockHeld) return;
     if (token == null || nodes.isEmpty || !nodesVerified) return;
+    // Claim healing up front: concurrent probes must not both
+    // run the interface-refresh retest and then both reconnect.
+    _healing = true;
+    try {
+      await _maybeAutoHealInner(lockHeld: lockHeld);
+    } finally {
+      _healing = false;
+    }
+  }
+
+  Future<void> _maybeAutoHealInner({bool lockHeld = false}) async {
     final lastAuto = _lastAutoReconnectAt;
     if (lastAuto != null &&
         DateTime.now().difference(lastAuto) < const Duration(seconds: 60)) {
@@ -1697,10 +1896,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     _autoHealAttempted = true;
-    _healing = true;
     _lastAutoReconnectAt = DateTime.now();
     _trace('auto-heal: full reconnect');
-    if (!lockHeld) _opBusy = true;
+    var acquired = false;
+    if (!lockHeld) {
+      acquired = _acquireOp('heal');
+      if (!acquired) {
+        // Another operation took the lock during the retest;
+        // never reconnect (or release) under someone else's lock.
+        _autoHealAttempted = false;
+        return;
+      }
+    }
     _emitNotice('连接不通，正在自动重新连接一次');
     try {
       await _reconnectInternal(reason: '自动恢复');
@@ -1714,8 +1921,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       healthMessage = '自动重新连接失败，请点重新连接';
       _emitNotice('自动重新连接失败，请点重新连接');
     } finally {
-      _healing = false;
-      if (!lockHeld) _opBusy = false;
+      if (acquired) _releaseOp();
       notifyListeners();
     }
   }
@@ -1751,62 +1957,65 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         groupSelections.containsKey(groupName)) {
       return;
     }
-    if (_opBusy) {
+    // 308: the WHOLE switch holds the operation lock — clash
+    // select, persistence, boundary reconnect and probe — so a
+    // disconnect/reconnect cannot interleave halfway through
+    // (307 only locked the boundary-reconnect tail).
+    if (!_acquireOp('select')) {
       throw CoreException('正在处理上一次操作，请稍等再切换');
     }
-    // Crossing the 直连/走节点 boundary changes the generated
-    // DNS/QUIC rules for this group (direct-DNS trio + QUIC kept,
-    // vs fakeip/remote + QUIC reject), which a selector switch
-    // alone cannot recompute (Grok v3.0.0 review). Remember it so
-    // the core is reconnected once below with a fresh config;
-    // node-to-node and auto switches stay instant.
-    final crossesDirectBoundary =
-        connected &&
-        routeMode == RouteMode.rule &&
-        !group.isDefaultGroup &&
-        (selectionForGroup(group) == StrategyGroup.directSelection) !=
-            (selection == StrategyGroup.directSelection);
-    if (connected) {
-      if (_clash == null) {
-        throw CoreException('现在没法切换，请先重新连接');
-      }
-      try {
-        await _clash!.select(selection, tag: group.tag);
-      } catch (_) {
-        notifyListeners();
-        throw CoreException(
-          group.isDefaultGroup
-              ? '切换节点失败，已恢复原来的节点'
-              : '切换「$groupName」失败，已恢复原来的选择',
-        );
-      }
-      groupNow = {...groupNow, groupName: selection};
-      if (group.isDefaultGroup) selectorNow = selection;
-    }
-    groupSelections = {...groupSelections, groupName: selection};
-    await storage.setGroupSelections(groupSelections);
-    if (group.isDefaultGroup) {
-      await storage.setSelectedNode(selection);
-    }
-    notifyListeners();
-    if (crossesDirectBoundary) {
-      _opBusy = true;
-      try {
-        await _reconnectInternal(reason: '策略组切换直连/走节点');
-        if (!connected || !clashReachable) {
-          throw CoreException('切换后连接没恢复');
+    try {
+      // Crossing the 直连/走节点 boundary changes the generated
+      // DNS/QUIC rules (direct-DNS trio + QUIC kept, vs
+      // fakeip/remote + QUIC reject), which a selector switch
+      // alone cannot recompute. 308: this includes the 默认分流
+      // group itself, whose DNS/QUIC now follow its selection.
+      // Node-to-node and auto switches stay instant.
+      final crossesDirectBoundary =
+          connected &&
+          routeMode != RouteMode.direct &&
+          (selectionForGroup(group) == StrategyGroup.directSelection) !=
+              (selection == StrategyGroup.directSelection);
+      if (connected) {
+        if (_clash == null) {
+          throw CoreException('现在没法切换，请先重新连接');
         }
-        _emitNotice('「$groupName」已切换并生效');
-      } catch (_) {
-        health = HealthState.problem;
-        healthMessage = '「$groupName」已保存，但重新连接没成功，请点重新连接';
-        _emitNotice(healthMessage!);
-      } finally {
-        _opBusy = false;
-        notifyListeners();
+        try {
+          await _clash!.select(selection, tag: group.tag);
+        } catch (_) {
+          notifyListeners();
+          throw CoreException(
+            group.isDefaultGroup
+                ? '切换节点失败，已恢复原来的节点'
+                : '切换「$groupName」失败，已恢复原来的选择',
+          );
+        }
+        groupNow = {...groupNow, groupName: selection};
+        if (group.isDefaultGroup) selectorNow = selection;
       }
-    } else if (connected && group.isDefaultGroup) {
-      await _probeHealth();
+      groupSelections = {...groupSelections, groupName: selection};
+      await storage.setGroupSelections(groupSelections);
+      if (group.isDefaultGroup) {
+        await storage.setSelectedNode(selection);
+      }
+      notifyListeners();
+      if (crossesDirectBoundary) {
+        try {
+          await _reconnectInternal(reason: '策略组切换直连/走节点');
+          if (!connected || !clashReachable) {
+            throw CoreException('切换后连接没恢复');
+          }
+          _emitNotice('「$groupName」已切换并生效');
+        } catch (_) {
+          health = HealthState.problem;
+          healthMessage = '「$groupName」已保存，但重新连接没成功，请点重新连接';
+          _emitNotice(healthMessage!);
+        }
+      } else if (connected && group.isDefaultGroup) {
+        await _probeHealth(healInline: true);
+      }
+    } finally {
+      _releaseOp();
     }
   }
 
@@ -1850,16 +2059,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _appliedRoutingRules = nextRules;
     }
 
-    if (_opBusy) {
+    // 308: never reconnect nested under another operation's lock
+    // (a refresh landing mid-reconnect used to start a second,
+    // concurrent reconnect). Throwing lets applyRoutingUpdate
+    // roll back to the cached rules for the next connect.
+    if (!_acquireOp('rules')) {
+      throw CoreException('正在处理上一次操作，分流规则将在下次连接时生效');
+    }
+    try {
       await run();
-    } else {
-      _opBusy = true;
-      try {
-        await run();
-      } finally {
-        _opBusy = false;
-        notifyListeners();
-      }
+    } finally {
+      _releaseOp();
     }
   }
 
@@ -1868,7 +2078,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     bool allowReconnect = true,
   }) async {
     if (incoming == null) return;
-    if (_switchingMode || !allowReconnect) {
+    if (_switchingMode || !allowReconnect || _opBusy) {
       // Avoid racing a mode switch / the connect that is about to
       // use these rules anyway; still cache the latest set.
       if (routingRules.shouldApplyUpdate(incoming)) {
@@ -1916,7 +2126,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _emitNotice('正在处理上一次操作，请稍等再切换模式');
       return false;
     }
-    _opBusy = true;
+    _acquireOp('op');
     _switchingMode = true;
     final oldMode = routeMode;
     try {
@@ -1954,8 +2164,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       _routeModeOverride = null;
       _switchingMode = false;
-      _opBusy = false;
-      notifyListeners();
+      _releaseOp();
     }
   }
 
@@ -1965,14 +2174,21 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// timestamps. Returns true when at least one node probed OK.
   /// Interface failure marks every node interfaceDown — distinct
   /// from a node timeout (P0-4/P1-12).
-  Future<void> _saveLatencyCache() => storage.saveLatencyCache({
-    for (final e in latencyInfo.entries)
-      e.key: (
-        ms: e.value.ms,
-        at: e.value.testedAt?.millisecondsSinceEpoch ?? 0,
-        ok: e.value.status == LatencyStatus.ok,
-      ),
-  });
+  Future<void> _saveLatencyCache() {
+    // 308: only entries with a real, recent timestamp persist;
+    // undated/ancient entries are pruned instead of resurrecting
+    // as fresh-looking results on the next launch.
+    final cutoff = DateTime.now().subtract(const Duration(days: 7));
+    return storage.saveLatencyCache({
+      for (final e in latencyInfo.entries)
+        if (e.value.testedAt != null && e.value.testedAt!.isAfter(cutoff))
+          e.key: (
+            ms: e.value.ms,
+            at: e.value.testedAt!.millisecondsSinceEpoch,
+            ok: e.value.status == LatencyStatus.ok,
+          ),
+    });
+  }
 
   /// 307: latency probe while disconnected via a temporary no-TUN
   /// core (same outbounds, loopback mixed inbound, own Clash port).
@@ -1980,48 +2196,88 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> probeLatencyDisconnected() async {
     if (connected) return refreshLatency();
     if (nodes.isEmpty || testingLatency) return false;
+    // 308: the probe core holds the operation lock, so connect /
+    // disconnect / logout / group-switch cannot race it (logout
+    // waits for the lock; a connect attempt gets busy feedback
+    // instead of starting the real core alongside the probe).
+    if (!_acquireOp('probe')) {
+      _emitNotice('正在处理上一次操作，请稍等再测速');
+      return false;
+    }
     testingLatency = true;
     notifyListeners();
+    final sessionGen = _sessionGen;
+    final probeNodes = List<PortalNode>.of(nodes);
+    bool sessionStale() =>
+        sessionGen != _sessionGen || _logoutPending || token == null;
     final secret = ClashApi.newSecret();
-    const probeClashPort = 19091;
+    // 308: mixed inbound carries random credentials (item 18) so
+    // other apps on the device cannot use the temporary proxy.
+    final probeAuth = (
+      username: 'probe${ClashApi.newSecret().substring(0, 8)}',
+      password: ClashApi.newSecret(),
+    );
     final sw = Stopwatch()..start();
     _trace('disconnected latency probe start');
     try {
       final ruleSetDir = await core.ruleSetDir();
-      final config = SingBoxConfig.buildJson(
-        nodes: nodes,
-        mode: routeMode,
-        clashSecret: secret,
-        ruleSetDir: ruleSetDir,
-        inbound: InboundKind.latencyProbe,
-        mixedPort: 17890,
-        clashPort: probeClashPort,
-        routing: routingRules,
-        groupSelections: groupSelections,
-      );
       final extras = core is CoreExtras ? core as CoreExtras : null;
-      final started = extras != null && await extras.startProbeCore(config);
-      if (!started) {
+      if (extras == null) {
         _emitNotice('测速没启动起来，请连接后再测');
         return false;
       }
-      final api = ClashApi(secret, port: probeClashPort);
-      var ready = false;
-      for (var i = 0; i < 20; i++) {
-        if (await api.ping()) {
-          ready = true;
+      // 308: port-occupied retry — walk a small port ladder
+      // instead of failing on the one fixed pair.
+      ClashApi? api;
+      const portPairs = [(17890, 19091), (17891, 19092), (17892, 19093)];
+      for (final (mixedPort, clashPort) in portPairs) {
+        if (sessionStale()) return false;
+        final config = SingBoxConfig.buildJson(
+          nodes: probeNodes,
+          mode: routeMode,
+          clashSecret: secret,
+          ruleSetDir: ruleSetDir,
+          inbound: InboundKind.latencyProbe,
+          mixedPort: mixedPort,
+          clashPort: clashPort,
+          routing: routingRules,
+          groupSelections: groupSelections,
+          probeAuth: probeAuth,
+        );
+        final started = await extras.startProbeCore(config);
+        if (!started) {
+          await extras.stopProbeCore();
+          continue;
+        }
+        final candidate = ClashApi(secret, port: clashPort);
+        var ready = false;
+        for (var i = 0; i < 14; i++) {
+          if (await candidate.ping()) {
+            ready = true;
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        if (ready) {
+          api = candidate;
           break;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await extras.stopProbeCore();
       }
-      if (!ready) {
+      if (api == null) {
         _emitNotice('测速没启动起来，请连接后再测');
         return false;
       }
       final result = await api.testLatency();
+      // 308: never write results back into a different account's
+      // session (logout / account switch during the probe).
+      if (sessionStale()) {
+        _trace('disconnected latency probe result dropped (session changed)');
+        return false;
+      }
       final now = DateTime.now();
       latencyInfo = {
-        for (final n in nodes)
+        for (final n in probeNodes)
           n.name: result[n.name] != null
               ? LatencyInfo(LatencyStatus.ok, ms: result[n.name], testedAt: now)
               : LatencyInfo(LatencyStatus.timeout, testedAt: now),
@@ -2034,12 +2290,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       return result.values.any((v) => v != null);
     } catch (e) {
       _trace('disconnected latency probe failed');
-      _emitNotice('测速失败，请检查网络后再试');
+      if (!sessionStale()) _emitNotice('测速失败，请检查网络后再试');
       return false;
     } finally {
+      // 308: stopProbeCore is awaited to completion natively
+      // (synchronous wait), so the probe ports/core are really
+      // gone before the lock frees for a connect.
       if (core is CoreExtras) await (core as CoreExtras).stopProbeCore();
       testingLatency = false;
-      notifyListeners();
+      _releaseOp();
     }
   }
 

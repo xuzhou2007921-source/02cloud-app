@@ -1,6 +1,20 @@
-/// Data models mirroring the portal client API (see portal-3xui app.py
-/// /api/client/*). Node credentials arrive at runtime from the portal;
-/// nothing node-specific is compiled into the app.
+// Data models mirroring the portal client API (see portal-3xui app.py
+// /api/client/*). Node credentials arrive at runtime from the portal;
+// nothing node-specific is compiled into the app.
+
+// 308 tolerant parsing helpers: a field with the wrong type from
+// the server must degrade to a default, never throw a TypeError
+// that takes down the whole model (and startup with it).
+String _str(Object? v, [String fallback = '']) => v is String ? v : fallback;
+int _int(Object? v, [int fallback = 0]) => switch (v) {
+  num n => n.toInt(),
+  String s => int.tryParse(s.trim()) ?? fallback,
+  _ => fallback,
+};
+Map<String, dynamic> _map(Object? v) =>
+    v is Map ? v.cast<String, dynamic>() : const {};
+List<dynamic> _list(Object? v) => v is List ? v : const [];
+
 class PortalNode {
   final String name;
   final String protocol; // hysteria2 | vless
@@ -33,7 +47,7 @@ class PortalNode {
       // config generation treats any non-empty value as real, so a
       // delivered `"obfs": null` must not become the string "null".
       params: {
-        for (final e in ((j['params'] as Map?) ?? const {}).entries)
+        for (final e in _map(j['params']).entries)
           if (e.value != null) e.key.toString(): e.value.toString(),
       },
     );
@@ -71,13 +85,13 @@ class TrafficInfo {
   });
 
   factory TrafficInfo.fromJson(Map<String, dynamic> j) => TrafficInfo(
-    up: (j['up'] as num?)?.toInt() ?? 0,
-    down: (j['down'] as num?)?.toInt() ?? 0,
-    used: (j['used'] as num?)?.toInt() ?? 0,
-    total: (j['total'] as num?)?.toInt() ?? 0,
-    expiryTimeMs: (j['expiry_time'] as num?)?.toInt() ?? 0,
+    up: _int(j['up']),
+    down: _int(j['down']),
+    used: _int(j['used']),
+    total: _int(j['total']),
+    expiryTimeMs: _int(j['expiry_time']),
     enable: j['enable'] == true,
-    limitIp: (j['limit_ip'] as num?)?.toInt() ?? 0,
+    limitIp: _int(j['limit_ip']),
   );
 
   int get remaining => total <= 0 ? -1 : (total - used).clamp(0, total);
@@ -111,9 +125,9 @@ class AccountWarning {
   });
 
   factory AccountWarning.fromJson(Map<String, dynamic> j) => AccountWarning(
-    type: (j['type'] ?? '') as String,
-    level: (j['level'] ?? 'warn') as String,
-    message: (j['message'] ?? '') as String,
+    type: _str(j['type']),
+    level: _str(j['level'], 'warn'),
+    message: _str(j['message']),
   );
 }
 
@@ -160,13 +174,13 @@ class ClientUpdate {
   }
 
   factory ClientUpdate.fromJson(Map<String, dynamic> j) => ClientUpdate(
-    version: (j['version'] ?? '') as String,
-    downloadPath: (j['download_path'] ?? '') as String,
-    sha256: ((j['sha256'] ?? '') as String).toLowerCase(),
-    size: (j['size'] as num?)?.toInt() ?? 0,
+    version: _str(j['version']),
+    downloadPath: _str(j['download_path']),
+    sha256: _str(j['sha256']).toLowerCase(),
+    size: _int(j['size']),
     buildCode: _parseBuildCode(j['build_code']),
-    minVersion: (j['min_version'] ?? '') as String,
-    releaseNotes: (j['release_notes'] ?? '') as String,
+    minVersion: _str(j['min_version']),
+    releaseNotes: _str(j['release_notes']),
   );
 
   /// True when this release is newer than the running app: a higher
@@ -669,7 +683,7 @@ class RoutingRules {
       if (domains != null && domains is! List) continue;
       if (cidrs != null && cidrs is! List) continue;
       List<String> strings(Object? value) => [
-        for (final e in (value as List? ?? const []))
+        for (final e in _list(value))
           if (e is String) e,
       ];
       out.add(
@@ -730,7 +744,7 @@ class RoutingRules {
       directDomains: rawDirect,
       proxyDomains: rawProxy,
       groups: _parseGroups(j['groups']),
-      rulesVersion: (rawVer as num?)?.toInt() ?? 0,
+      rulesVersion: _int(rawVer),
     );
   }
 
@@ -861,7 +875,7 @@ class ClientConfig {
   });
 
   factory ClientConfig.fromJson(Map<String, dynamic> j) {
-    final rawTips = (j['tips'] as Map?) ?? const {};
+    final rawTips = _map(j['tips']);
     String pick(String key, String fallback) {
       final v = j[key];
       return v is String && v.isNotEmpty ? v : fallback;
@@ -926,40 +940,38 @@ class MeInfo {
       isWindows ? latestWindowsVersion : latestAndroidVersion;
 
   factory MeInfo.fromJson(Map<String, dynamic> j) {
-    final ann = (j['announcement'] as Map?) ?? const {};
-    final usage = (j['usage'] as Map?) ?? const {};
-    final latest = (j['latest_client'] as Map?) ?? const {};
-    final android = (latest['android'] as Map?) ?? const {};
-    final windows = (latest['windows'] as Map?) ?? const {};
-    final user = (j['user'] as Map?) ?? const {};
-    final rawWarnings = (j['warnings'] as List?) ?? const [];
-    final warnings = rawWarnings
+    final ann = _map(j['announcement']);
+    final usage = _map(j['usage']);
+    final latest = _map(j['latest_client']);
+    final android = _map(latest['android']);
+    final windows = _map(latest['windows']);
+    final user = _map(j['user']);
+    final warnings = _list(j['warnings'])
         .whereType<Map>()
         .map((w) => AccountWarning.fromJson(w.cast<String, dynamic>()))
         .where((w) => w.message.isNotEmpty)
         .toList();
-    final clientConfig = ClientConfig.fromJson(
-      ((j['client_config'] as Map?) ?? const {}).cast<String, dynamic>(),
-    );
+    final clientConfig = ClientConfig.fromJson(_map(j['client_config']));
+    final annText = _str(ann['text']);
     return MeInfo(
-      username: (user['username'] ?? '') as String,
+      username: _str(user['username']),
       isAdmin: user['is_admin'] == true,
-      siteName: (j['site_name'] ?? '02 云') as String,
-      announcement: ((ann['text'] ?? '') as String).isNotEmpty
-          ? (ann['text'] ?? '') as String
-          : clientConfig.announcement,
-      announcementUpdatedAt: (ann['updated_at'] as num?)?.toInt() ?? 0,
-      traffic: TrafficInfo.fromJson(
-        ((j['traffic'] as Map?) ?? const {}).cast<String, dynamic>(),
-      ),
+      siteName: _str(j['site_name'], '02 云'),
+      announcement: annText.isNotEmpty ? annText : clientConfig.announcement,
+      announcementUpdatedAt: _int(ann['updated_at']),
+      traffic: TrafficInfo.fromJson(_map(j['traffic'])),
       warnings: warnings,
-      usageToday: (usage['today'] as num?)?.toInt() ?? 0,
-      usageYesterday: (usage['yesterday'] as num?)?.toInt() ?? 0,
-      usageLast7: (usage['last7_total'] as num?)?.toInt() ?? 0,
-      latestAndroidVersion: android['version'] as String?,
-      latestWindowsVersion: windows['version'] as String?,
-      latestAndroid: ClientUpdate.fromJson(android.cast<String, dynamic>()),
-      latestWindows: ClientUpdate.fromJson(windows.cast<String, dynamic>()),
+      usageToday: _int(usage['today']),
+      usageYesterday: _int(usage['yesterday']),
+      usageLast7: _int(usage['last7_total']),
+      latestAndroidVersion: android['version'] is String
+          ? android['version'] as String
+          : null,
+      latestWindowsVersion: windows['version'] is String
+          ? windows['version'] as String
+          : null,
+      latestAndroid: ClientUpdate.fromJson(android),
+      latestWindows: ClientUpdate.fromJson(windows),
       clientConfig: clientConfig,
     );
   }
@@ -981,6 +993,7 @@ extension RouteModeLabel on RouteMode {
 }
 
 String fmtBytes(num n) {
+  if (!n.isFinite || n < 0) return '0 B';
   var v = n.toDouble();
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   var i = 0;
@@ -995,16 +1008,21 @@ String fmtBytes(num n) {
 /// Compare dotted versions: negative if a is older, 0 if equal,
 /// positive if a is newer.
 int compareVersions(String a, String b) {
-  List<int> parse(String v) => v
+  // 308: compare numeric segments as digit strings (strip leading
+  // zeros, then length, then lexicographic) so a huge segment
+  // from a malformed server version cannot overflow int.parse.
+  List<String> parse(String v) => v
       .split(RegExp(r'[^0-9]+'))
       .where((e) => e.isNotEmpty)
-      .map(int.parse)
+      .map((e) => e.replaceFirst(RegExp(r'^0+'), ''))
       .toList();
   final pa = parse(a), pb = parse(b);
   for (var i = 0; i < pa.length || i < pb.length; i++) {
-    final x = i < pa.length ? pa[i] : 0;
-    final y = i < pb.length ? pb[i] : 0;
-    if (x != y) return x.compareTo(y);
+    final x = i < pa.length ? pa[i] : '';
+    final y = i < pb.length ? pb[i] : '';
+    if (x.length != y.length) return x.length.compareTo(y.length);
+    final c = x.compareTo(y);
+    if (c != 0) return c;
   }
   return 0;
 }
