@@ -371,4 +371,23 @@ void main() {
       expect(cmake, contains('/utf-8'));
     });
   });
+
+  group('version consistency', () {
+    // v2.0.8 first release forgot lib/main.dart's appVersion constant,
+    // so the UI kept showing 2.0.7 after updating. Keep them in sync.
+    test('appVersion constant matches pubspec versionName', () {
+      final main = File('lib/main.dart').readAsStringSync();
+      final pubspec = File('pubspec.yaml').readAsStringSync();
+      final constant = RegExp(
+        r"const appVersion = '([0-9]+\.[0-9]+\.[0-9]+)';",
+      ).firstMatch(main)?.group(1);
+      final versionName = RegExp(
+        r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)',
+        multiLine: true,
+      ).firstMatch(pubspec)?.group(1);
+      expect(constant, isNotNull);
+      expect(versionName, isNotNull);
+      expect(constant, versionName);
+    });
+  });
 }

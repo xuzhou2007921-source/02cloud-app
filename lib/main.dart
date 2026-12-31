@@ -12,7 +12,7 @@ import 'src/portal_api.dart';
 import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.7';
+const appVersion = '2.0.8';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
