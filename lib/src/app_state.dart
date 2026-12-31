@@ -185,6 +185,22 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// in-flight connect must not leave a tunnel behind (P1-2).
   bool _logoutPending = false;
 
+  /// Bumped on every logout. A connect that started under an older
+  /// session generation must abort instead of bringing the tunnel
+  /// up after logout — even when logout's 90s wait timed out while
+  /// a UAC/VPN consent dialog was still open (v2.0.8).
+  int _sessionGen = 0;
+
+  /// Bumped whenever the core stops or a new core starts. Latency
+  /// probes and health checks from an older generation are stale:
+  /// their results must never be written back or judge the new
+  /// connection (2026-12-31 Windows 连接异常 false alarm).
+  int _coreGen = 0;
+  Future<bool>? _latencyInFlight;
+  int _latencyInFlightGen = -1;
+  DateTime? _lastLatencyProbeAt;
+  String? _lastLatencyProbeDetail;
+
   /// When the core last reached running, and when an automatic
   /// reconnect last fired — auto-reconnect cooldown bookkeeping so
   /// a flapping probe cannot restart the core every few seconds
@@ -373,6 +389,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   void _onCoreState(CoreState s) {
     final was = coreState;
     coreState = s;
+    if (s != was &&
+        (s == CoreState.starting ||
+            s == CoreState.stopped ||
+            s == CoreState.error)) {
+      // A new core lifecycle begins (or the old one ended): probes
+      // still in flight belong to the previous core.
+      _coreGen++;
+    }
     if (s == CoreState.error) {
       health = HealthState.disconnected;
       unawaited(() async {
@@ -467,6 +491,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   // ------------------------------------------------------ login/out
 
   Future<void> login(String username, String password) async {
+    _logoutPending = false;
     busy = true;
     loadError = null;
     notifyListeners();
@@ -555,10 +580,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     // Flag it, wait for the lock, then really stop the tunnel
     // before clearing anything.
     _logoutPending = true;
+    _sessionGen++;
     try {
       await disconnectAndWait();
     } finally {
-      _logoutPending = false;
+      // If a connect is still stuck (e.g. consent dialog open past
+      // the 90s wait), keep the flag up: clearing it here let that
+      // connect finish and raise the tunnel after logout. login()
+      // clears it for the next session; _sessionGen guards the
+      // in-flight connect either way.
+      if (!_opBusy) _logoutPending = false;
     }
     final t = token;
     token = null;
@@ -809,6 +840,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     required bool refreshFirst,
     bool healInline = true,
   }) async {
+    final sessionGen = _sessionGen;
+    bool sessionStale() => sessionGen != _sessionGen || _logoutPending;
     lastError = null;
     if (refreshFirst && token != null) {
       final ok = await refresh(
@@ -819,7 +852,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         _emitNotice('没连上 02 云网站，先用上次的节点连接');
       }
     }
-    if (_logoutPending) {
+    if (sessionStale()) {
       throw CoreException('正在退出登录，已取消连接');
     }
     if (authExpired || token == null) {
@@ -834,7 +867,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final granted = await core.prepare();
     if (!granted) throw CoreException('需要允许 VPN 权限才能连接');
-    if (_logoutPending) {
+    if (sessionStale()) {
       throw CoreException('正在退出登录，已取消连接');
     }
     _clashSecret = ClashApi.newSecret();
@@ -876,17 +909,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     try {
       try {
         await startOnce(ruleSetDir);
-      } on CoreException {
-        if (ruleSetDir == null || routeMode != RouteMode.rule) rethrow;
+      } on CoreException catch (e) {
+        if (ruleSetDir == null ||
+            routeMode != RouteMode.rule ||
+            e.kind != CoreErrorKind.ruleSetInvalid) {
+          rethrow;
+        }
         // Rule-set self-heal (P1-4): a corrupt .srs makes the core
         // refuse the whole config. Retry once without rule-sets
         // and say so, instead of failing every connect forever.
+        // Only when the error actually points at the rule-set files
+        // (v2.0.8): a UAC decline or other start failure must not be
+        // misreported as a corrupt rule file or retried.
         _emitNotice('连接规则文件可能损坏，已先不用它重新连接，国内网站可能会慢一点');
         ruleSetDir = null;
         _syncCoreState();
         if (connected || transitioning) {
           await core.stop();
           _syncCoreState();
+        }
+        if (sessionStale()) {
+          throw CoreException('正在退出登录，已取消连接');
         }
         await startOnce(null);
       }
@@ -916,7 +959,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       rethrow;
     }
-    if (_logoutPending) {
+    if (sessionStale()) {
       // Logout arrived while connecting: do not leave the tunnel up.
       await _disconnectInternal();
       throw CoreException('正在退出登录，已断开连接');
@@ -1176,12 +1219,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// chosen node otherwise; direct mode only needs the core, since
   /// traffic bypasses nodes by design).
   ///
-  /// Anti-false-kill (2026-12-31 Windows log): when the connection
-  /// was healthy, one failed probe does not judge 连接异常 or
-  /// trigger an auto-reconnect — it re-probes once to confirm.
-  /// Two consecutive failures are required. A connection that was
-  /// never healthy (first probe after connect) is judged at once,
-  /// so a genuinely dead node still surfaces immediately.
+  /// Anti-false-kill (2026-12-31 Windows log): one failed probe
+  /// does not judge 连接异常 or trigger an auto-reconnect — it
+  /// re-probes once to confirm, including the first probe after a
+  /// (re)connect (v2.0.8: that first failure used to judge at once
+  /// and, combined with a stale probe from the previous core,
+  /// produced 连接异常 while traffic was flowing). Two consecutive
+  /// failures are required. Results from a previous core
+  /// generation are discarded entirely.
   Future<bool> _probeHealth({
     bool allowHeal = true,
     bool healInline = false,
@@ -1196,16 +1241,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       if (allowHeal) await _takeoverRunningCore();
       return false;
     }
-    final wasHealthy = health == HealthState.healthy;
+    final gen = _coreGen;
+    bool stale() => gen != _coreGen;
 
     var pingOk = await _clash!.ping();
-    if (!pingOk && wasHealthy && connected) {
+    if (stale()) return false;
+    if (!pingOk && connected) {
       // Confirm before judging: one dropped answer is not a death.
       healthMessage = '刚才没测通，正在复测…';
       notifyListeners();
       await Future<void>.delayed(const Duration(seconds: 1));
-      if (!connected) return false;
+      if (!connected || stale()) return false;
       pingOk = await _clash!.ping();
+      if (stale()) return false;
     }
     clashReachable = pingOk;
     if (!pingOk) {
@@ -1226,14 +1274,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     var ok = await refreshLatency();
-    if (!connected) return false;
-    if (!_selectionOk(ok) && wasHealthy) {
+    if (!connected || stale()) return false;
+    if (!_selectionOk(ok)) {
       healthMessage = '刚才没测通，正在复测…';
       notifyListeners();
       await Future<void>.delayed(const Duration(seconds: 1));
-      if (!connected) return false;
+      if (!connected || stale()) return false;
       ok = await refreshLatency();
-      if (!connected) return false;
+      if (!connected || stale()) return false;
     }
     if (_selectionOk(ok)) {
       health = HealthState.healthy;
@@ -1490,11 +1538,26 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// timestamps. Returns true when at least one node probed OK.
   /// Interface failure marks every node interfaceDown — distinct
   /// from a node timeout (P0-4/P1-12).
-  Future<bool> refreshLatency() async {
-    if (!connected || _clash == null) return false;
-    if (testingLatency) {
-      return latencyInfo.values.any((i) => i.status == LatencyStatus.ok);
+  Future<bool> refreshLatency() {
+    if (!connected || _clash == null) return Future.value(false);
+    final gen = _coreGen;
+    final existing = _latencyInFlight;
+    if (existing != null && _latencyInFlightGen == gen) {
+      // Same core already probing: wait for that result instead of
+      // returning the previous (possibly failed) verdict (v2.0.8).
+      return existing;
     }
+    late final Future<bool> fut;
+    fut = _refreshLatencyInner(gen, _clash!).whenComplete(() {
+      if (identical(_latencyInFlight, fut)) _latencyInFlight = null;
+    });
+    _latencyInFlight = fut;
+    _latencyInFlightGen = gen;
+    return fut;
+  }
+
+  Future<bool> _refreshLatencyInner(int gen, ClashApi clash) async {
+    bool stale() => gen != _coreGen || !identical(clash, _clash);
     testingLatency = true;
     latencyInfo = {
       for (final n in nodes)
@@ -1508,8 +1571,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     };
     notifyListeners();
     try {
-      final result = await _clash!.testLatency();
+      final result = await clash.testLatency();
       final now = DateTime.now();
+      _lastLatencyProbeAt = now;
+      _lastLatencyProbeDetail =
+          '${clash.lastLatencyTarget ?? '未知目标'} '
+          '${clash.lastLatencyRaw ?? ''}'
+          '${stale() ? '（旧连接的结果，已作废）' : ''}';
+      if (stale()) {
+        // The core restarted while probing: this result belongs to
+        // the previous core and must not judge the new connection.
+        return latencyInfo.values.any((i) => i.status == LatencyStatus.ok);
+      }
       latencyInfo = {
         for (final n in nodes)
           n.name: result[n.name] != null
@@ -1518,21 +1591,33 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       };
       // Selector truth for the current-node label.
       try {
-        final p = await _clash!.proxies();
-        selectorNow = p.current;
-        autoNow = p.autoNow;
+        final p = await clash.proxies();
+        if (!stale()) {
+          selectorNow = p.current;
+          autoNow = p.autoNow;
+        }
       } catch (_) {}
       return result.values.any((v) => v != null);
     } catch (e) {
       debugPrint('refreshLatency failed: $e');
       final now = DateTime.now();
+      _lastLatencyProbeAt = now;
+      _lastLatencyProbeDetail =
+          '${clash.lastLatencyTarget ?? '未知目标'} '
+          '${clash.lastLatencyRaw ?? 'interface error'}'
+          '${stale() ? '（旧连接的结果，已作废）' : ''}';
+      if (stale()) {
+        return latencyInfo.values.any((i) => i.status == LatencyStatus.ok);
+      }
       latencyInfo = {
         for (final n in nodes)
           n.name: LatencyInfo(LatencyStatus.interfaceDown, testedAt: now),
       };
       return false;
     } finally {
-      testingLatency = false;
+      // Only the current generation may clear the flag; a stale
+      // probe finishing late must not hide a newer probe.
+      if (gen == _coreGen) testingLatency = false;
       if (!_disposed) notifyListeners();
     }
   }
@@ -1583,6 +1668,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       reconnectLines: [
         for (final r in reconnectHistory) '${stamp(r.at)} ${r.reason}',
       ],
+      latencyProbeLine: _lastLatencyProbeAt == null
+          ? null
+          : '${stamp(_lastLatencyProbeAt!)} ${_lastLatencyProbeDetail ?? ''}',
       coreStartedLabel: _lastCoreStartedAt == null
           ? null
           : stamp(_lastCoreStartedAt!),

@@ -73,6 +73,7 @@ class FakeCore implements ProxyCore {
   int startCount = 0;
   int stopCount = 0;
   bool failNextStart = false;
+  CoreErrorKind failKind = CoreErrorKind.other;
   String? ruleDir;
   Completer<void>? startGate;
   final List<String> configs = [];
@@ -107,7 +108,7 @@ class FakeCore implements ProxyCore {
     if (failNextStart) {
       failNextStart = false;
       _set(CoreState.error);
-      throw CoreException('启动失败（测试）');
+      throw CoreException('启动失败（测试）', kind: failKind);
     }
     _set(CoreState.running);
   }
@@ -313,9 +314,11 @@ void main() {
 
   group('v2.0.7 rule-set self-heal', () {
     test('start failure with rule-sets retries without them', () async {
+      // v2.0.8: only a rule-set error triggers the retry.
       final core = FakeCore()
         ..ruleDir = '/tmp/rules'
-        ..failNextStart = true;
+        ..failNextStart = true
+        ..failKind = CoreErrorKind.ruleSetInvalid;
       final clash = FakeClash();
       final m = await makeState(core: core, clash: clash);
       await m.state.init();

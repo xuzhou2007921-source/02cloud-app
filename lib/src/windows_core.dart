@@ -144,7 +144,10 @@ class WindowsCore implements ProxyCore {
           await _startTun(buildConfig, clashSecret, coreExe);
         } on ElevationDeclined {
           if (pref == 'tun') {
-            throw CoreException('这种连接方式需要你授权，刚才点了「否」，已取消连接');
+            throw CoreException(
+              '这种连接方式需要你授权，刚才点了「否」，已取消连接',
+              kind: CoreErrorKind.userCancelled,
+            );
           }
           _appendLog('UAC declined; falling back to system-proxy mode');
           fellBackToSystemProxy = true;
@@ -280,7 +283,13 @@ class WindowsCore implements ProxyCore {
         return;
       }
       if (_coreExited || await _helperGone()) {
-        throw CoreException(await _failureMessage('连接没启动起来'));
+        final msg = await _failureMessage('连接没启动起来');
+        throw CoreException(
+          msg,
+          kind: looksLikeRuleSetError(msg)
+              ? CoreErrorKind.ruleSetInvalid
+              : CoreErrorKind.other,
+        );
       }
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
@@ -558,7 +567,12 @@ class WindowsCore implements ProxyCore {
       ]).timeout(const Duration(seconds: 10));
       if (r.exitCode != 0) {
         final msg = sanitizeLog('${r.stderr}${r.stdout}').trim();
-        throw CoreException(msg.isEmpty ? '连接设置有问题' : '连接设置有问题：$msg');
+        throw CoreException(
+          msg.isEmpty ? '连接设置有问题' : '连接设置有问题：$msg',
+          kind: looksLikeRuleSetError(msg)
+              ? CoreErrorKind.ruleSetInvalid
+              : CoreErrorKind.configInvalid,
+        );
       }
     } on CoreException {
       rethrow;

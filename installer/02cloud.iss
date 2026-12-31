@@ -5,7 +5,7 @@
 ; Output: installer\Output\02Cloud-<version>-windows-amd64-setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.7"
+  #define MyAppVersion "2.0.8"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\build\windows\x64\runner\Release"

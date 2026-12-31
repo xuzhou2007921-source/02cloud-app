@@ -154,7 +154,13 @@ class AndroidCore implements ProxyCore {
       await _method.invokeMethod('start', {'config': configJson});
     } on PlatformException catch (e) {
       _set(CoreState.error);
-      throw CoreException(e.message ?? '启动失败');
+      final msg = e.message ?? '启动失败';
+      throw CoreException(
+        msg,
+        kind: looksLikeRuleSetError(msg)
+            ? CoreErrorKind.ruleSetInvalid
+            : CoreErrorKind.other,
+      );
     }
   }
 
@@ -408,6 +414,7 @@ String formatLogExport({
   String? transportLabel,
   List<String> latencyLines = const [],
   List<String> reconnectLines = const [],
+  String? latencyProbeLine,
   String? coreStartedLabel,
   required String body,
 }) {
@@ -431,6 +438,8 @@ String formatLogExport({
       if (healthMessage != null && healthMessage.isNotEmpty)
         '提示：$healthMessage',
       if (latencyLines.isNotEmpty) '测速：${latencyLines.join('；')}',
+      if (latencyProbeLine != null && latencyProbeLine.isNotEmpty)
+        '最近测速：$latencyProbeLine',
       if (coreStartedLabel != null) '本次连接启动：$coreStartedLabel',
       if (reconnectLines.isNotEmpty) '最近重连：${reconnectLines.join('；')}',
       '（密码和节点地址已自动隐藏）',
@@ -441,11 +450,42 @@ String formatLogExport({
   return '$header\n${clean.isEmpty ? '（暂无日志）' : clean}';
 }
 
+enum CoreErrorKind {
+  other,
+
+  /// The user said no (e.g. declined the Windows UAC prompt in
+  /// TUN-only mode). Never a reason to retry differently.
+  userCancelled,
+
+  /// The core rejected the generated config for a reason that is
+  /// not the bundled rule-set files.
+  configInvalid,
+
+  /// The bundled geoip/geosite rule-set files themselves look
+  /// corrupt/unreadable — the only case where retrying without
+  /// rule-sets (self-heal) makes sense (v2.0.8).
+  ruleSetInvalid,
+}
+
 class CoreException implements Exception {
   final String message;
-  CoreException(this.message);
+  final CoreErrorKind kind;
+  CoreException(this.message, {this.kind = CoreErrorKind.other});
   @override
   String toString() => message;
+}
+
+/// True when a core error message points at the bundled rule-set
+/// files (geoip-cn/geosite-cn .srs) rather than anything else.
+/// Deliberately narrow: a UAC decline, a port clash or a bad node
+/// must never be misread as "rule file corrupt" (v2.0.8).
+bool looksLikeRuleSetError(String message) {
+  final m = message.toLowerCase();
+  return m.contains('rule-set') ||
+      m.contains('ruleset') ||
+      m.contains('.srs') ||
+      m.contains('geoip') ||
+      m.contains('geosite');
 }
 
 /// Clash-API control client (selector switching, urltest latency,
@@ -587,23 +627,47 @@ class ClashApi {
   /// Trigger urltest for the auto group; returns name -> delay ms
   /// (null = that node timed out). Falls back to the second probe
   /// target when the first errors or every node times out.
-  Future<Map<String, int?>> testLatency({int timeoutMs = 3000}) async {
+  /// Which probe target produced the last [testLatency] result and
+  /// the raw per-node outcome, for the log export header. Host only,
+  /// no secrets (v2.0.8: a 连接异常 log must show what was probed).
+  String? lastLatencyTarget;
+  String? lastLatencyRaw;
+
+  String _rawLatency(Map<String, int?> r) => r.entries
+      .map((e) => '${e.key}=${e.value == null ? 'timeout' : '${e.value}ms'}')
+      .join(', ');
+
+  Future<Map<String, int?>> testLatency({int timeoutMs = 5000}) async {
     Object? firstError;
     Map<String, int?>? first;
     try {
       first = await _testLatencyOnce(latencyTargets.first, timeoutMs);
-      if (first.values.any((v) => v != null)) return first;
+      if (first.values.any((v) => v != null)) {
+        lastLatencyTarget = latencyTargets.first;
+        lastLatencyRaw = _rawLatency(first);
+        return first;
+      }
     } catch (e) {
       firstError = e;
     }
     try {
       final second = await _testLatencyOnce(latencyTargets[1], timeoutMs);
       if (second.values.any((v) => v != null) || first == null) {
+        lastLatencyTarget = latencyTargets[1];
+        lastLatencyRaw = _rawLatency(second);
         return second;
       }
+      lastLatencyTarget = latencyTargets.first;
+      lastLatencyRaw = _rawLatency(first);
       return first;
     } catch (_) {
-      if (first != null) return first;
+      if (first != null) {
+        lastLatencyTarget = latencyTargets.first;
+        lastLatencyRaw = _rawLatency(first);
+        return first;
+      }
+      lastLatencyTarget = latencyTargets.first;
+      lastLatencyRaw = 'interface error';
       throw firstError ?? CoreException('延迟测试失败');
     }
   }
