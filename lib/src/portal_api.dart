@@ -36,7 +36,7 @@ String _asString(Object? v, [String fallback = '']) =>
 /// exactly so the app never sends a form the website would reject
 /// with a different message. Returns a plain-language error, or
 /// null when the form is ready to send. The website re-checks
-/// everything (invite validity, name/QQ already taken) — those
+/// everything (invite validity when one is given, name/QQ taken) — those
 /// answers come back as [PortalException] messages.
 String? validateRegistration({
   required String inviteCode,
@@ -45,7 +45,6 @@ String? validateRegistration({
   required String password,
   required String confirmPassword,
 }) {
-  if (inviteCode.trim().isEmpty) return '请填写邀请码';
   if (!RegExp(r'^[1-9][0-9]{4,10}@qq\.com$')
       .hasMatch(qqEmail.trim().toLowerCase())) {
     return '请输入正确的 QQ 邮箱（数字@qq.com）';

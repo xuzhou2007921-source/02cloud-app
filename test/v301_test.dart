@@ -41,7 +41,8 @@ void main() {
     });
 
     test('each bad field gets its plain-language message', () {
-      expect(check(invite: ' '), '请填写邀请码');
+      expect(check(invite: ''), isNull); // invite code is optional
+      expect(check(invite: ' '), isNull);
       expect(check(qq: 'abc@qq.com'), contains('QQ 邮箱'));
       expect(check(qq: '1234@qq.com'), contains('QQ 邮箱'));
       expect(check(qq: '123456@gmail.com'), contains('QQ 邮箱'));
@@ -105,6 +106,37 @@ void main() {
         'invite_code': 'ABCD-EFGH-IJKL',
         'qq_email': '123456@qq.com',
       });
+    });
+
+    test('empty invite code registers with empty invite_code', () async {
+      Map<String, dynamic>? regBody;
+      final api = PortalApi(
+        MockClient((req) async {
+          switch (req.url.path) {
+            case '/api/me':
+              return jsonResp({'success': true, 'csrf': 'c1'}, 200);
+            case '/api/register':
+              regBody = jsonDecode(req.body) as Map<String, dynamic>;
+              return jsonResp({'success': true}, 200);
+            default:
+              return jsonResp({
+                'success': true,
+                'token': 'tok',
+                'token_expires_at': 9999999999,
+                'user': {'username': 'friend_1', 'is_admin': false},
+                'site_name': '02 云',
+              }, 200);
+          }
+        }),
+      );
+      final r = await api.register(
+        inviteCode: '  ',
+        qqEmail: '123456@qq.com',
+        username: 'friend_1',
+        password: 'password8',
+      );
+      expect(r.token, 'tok');
+      expect(regBody?['invite_code'], '');
     });
 
     test('server rejection surfaces its message, no login attempt', () async {

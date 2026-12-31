@@ -767,7 +767,7 @@ class _LoginPageState extends State<LoginPage> {
                           ),
                         ),
                         child: const Text(
-                          '使用邀请码注册',
+                          '注册账号',
                           style: TextStyle(
                             color: _accent,
                             fontWeight: FontWeight.w600,
@@ -786,7 +786,7 @@ class _LoginPageState extends State<LoginPage> {
   }
 }
 
-/// In-app registration: invite code + QQ email, same checks as
+/// In-app registration: QQ email (invite code optional), same checks as
 /// the website. Success logs straight in (AppState.register) and
 /// pops back to the root, which is now the home page.
 class RegisterPage extends StatefulWidget {
@@ -906,7 +906,7 @@ class _RegisterPageState extends State<RegisterPage> {
                 children: [
                   _FadeIn(
                     child: Text(
-                      '填邀请码和 QQ 邮箱就能注册，注册完直接登录。',
+                      '填 QQ 邮箱就能注册，邀请码有就填、没有也能注册。注册完直接登录。',
                       style: TextStyle(color: _muted(context), fontSize: 14.5),
                     ),
                   ),
@@ -914,7 +914,7 @@ class _RegisterPageState extends State<RegisterPage> {
                   _field(
                     1,
                     _invite,
-                    hint: '邀请码',
+                    hint: '邀请码（选填）',
                     icon: Icons.confirmation_number_outlined,
                   ),
                   const SizedBox(height: 13),
