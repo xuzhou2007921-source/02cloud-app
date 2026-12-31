@@ -404,22 +404,39 @@ String formatLogExport({
   required String nodeLabel,
   required String modeLabel,
   required String healthLabel,
+  String? healthMessage,
+  String? transportLabel,
+  List<String> latencyLines = const [],
+  List<String> reconnectLines = const [],
+  String? coreStartedLabel,
   required String body,
 }) {
   String two(int v) => v.toString().padLeft(2, '0');
   final stamp =
       '${time.year}-${two(time.month)}-${two(time.day)} '
       '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
-  final header = [
-    '02 云连接日志',
-    '版本：$appVersion',
-    '时间：$stamp',
-    '节点：$nodeLabel',
-    '模式：$modeLabel',
-    '状态：$healthLabel',
-    '（密码、令牌和节点地址已自动隐藏）',
-    '----------------------------------------',
-  ].join('\n');
+  // Header carries the exact on-screen message, per-node probe
+  // results and recent reconnect reasons — without them a
+  // 连接异常 log cannot be diagnosed (2026-12-31 Windows log).
+  // Everything still goes through sanitizeLog below.
+  final header = sanitizeLog(
+    [
+      '02 云连接日志',
+      '版本：$appVersion',
+      '时间：$stamp',
+      '节点：$nodeLabel',
+      '模式：$modeLabel',
+      if (transportLabel != null) '连接方式：$transportLabel',
+      '状态：$healthLabel',
+      if (healthMessage != null && healthMessage.isNotEmpty)
+        '提示：$healthMessage',
+      if (latencyLines.isNotEmpty) '测速：${latencyLines.join('；')}',
+      if (coreStartedLabel != null) '本次连接启动：$coreStartedLabel',
+      if (reconnectLines.isNotEmpty) '最近重连：${reconnectLines.join('；')}',
+      '（密码和节点地址已自动隐藏）',
+      '----------------------------------------',
+    ].join('\n'),
+  );
   final clean = truncateLog(sanitizeLog(body)).trim();
   return '$header\n${clean.isEmpty ? '（暂无日志）' : clean}';
 }
@@ -494,9 +511,9 @@ class ClashApi {
     final r = await _client
         .get(_uri('/proxies'), headers: _headers)
         .timeout(const Duration(seconds: 5));
-    if (r.statusCode != 200) throw CoreException('核心控制接口异常');
+    if (r.statusCode != 200) throw CoreException('连接状态读不到');
     final decoded = jsonDecode(utf8.decode(r.bodyBytes));
-    if (decoded is! Map) throw CoreException('核心控制接口异常');
+    if (decoded is! Map) throw CoreException('连接状态读不到');
     final data = decoded.cast<String, dynamic>();
     final proxies = data['proxies'] is Map
         ? (data['proxies'] as Map).cast<String, dynamic>()

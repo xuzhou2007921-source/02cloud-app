@@ -106,11 +106,22 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var userStopRequested = false
     @Volatile private var lastConfigInMemory: String? = null
 
+    // Serializes all default-interface-monitor state below
+    // (interfaceListener, network callbacks, lastReportedInterface,
+    // lastUnderlyingNetwork). Network callbacks, core threads
+    // (clearDNSCache/openTun/start+close monitor) and cleanup can all
+    // arrive concurrently; without this an older selection could be
+    // reported after a newer one, or a stale close could unregister a
+    // newer monitor. Lock order: coreLock -> interfaceMonitorLock,
+    // never the reverse (nothing under this lock takes coreLock).
+    private val interfaceMonitorLock = ReentrantLock()
+
     @Volatile private var interfaceListener: InterfaceUpdateListener? = null
     @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var myTunName: String? = null
     @Volatile private var lastReportedInterface: String? = null
+    @Volatile private var lastReportedValidated: Boolean? = null
     @Volatile private var lastUnderlyingNetwork: Network? = null
 
     private val localDnsTransport: LocalDNSTransport by lazy {
@@ -319,7 +330,6 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     private fun doStopLocked(clearConfig: Boolean, keepRestoreFlag: Boolean, reason: String) {
         CoreLog.i("stopping core ($reason)")
         cleanupServerLocked()
-        lastReportedInterface = null
         if (clearConfig) {
             VpnState.clearConfig(this)
             lastConfigInMemory = null
@@ -350,7 +360,19 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
         tunFd = null
         tunEstablished = false
-        lastUnderlyingNetwork = null
+        // The core is gone (or going): unregister the network callbacks
+        // and drop the listener so network changes while the VPN is off
+        // cannot call into a dead core, and a failed start leaves no
+        // monitor behind. Done after closeService()/close() above so a
+        // closeDefaultInterfaceMonitor callback from the core during
+        // shutdown is not blocked on this lock.
+        interfaceMonitorLock.lock()
+        try {
+            stopInterfaceMonitorLocked("cleanup")
+            lastUnderlyingNetwork = null
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
     }
 
     private fun stopForegroundAndSelf() {
@@ -691,8 +713,13 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         // Tell the system which physical network carries this VPN so
         // connectivity checks / underlying-network consumers do not
         // mistake the tunnel for its own underlying network.
-        lastUnderlyingNetwork = null
-        updateUnderlyingNetworks()
+        interfaceMonitorLock.lock()
+        try {
+            lastUnderlyingNetwork = null
+            updateUnderlyingNetworksLocked()
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
         return pfd.detachFd()
     }
 
@@ -709,11 +736,24 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     // ------------------------------------------ default interface monitor
     //
     // The core binds outbound sockets to the interface reported here
-    // (auto_detect_interface). Reporting the VPN's own tun interface,
-    // or a dead/unvalidated network, black-holes every dial. So:
-    // candidates must be INTERNET + NOT_VPN + non-tun, only VALIDATED
-    // networks are reported, and among those the system default
+    // (auto_detect_interface). Reporting the VPN's own tun interface
+    // black-holes every dial, so candidates must be INTERNET + NOT_VPN
+    // + non-tun. A VALIDATED network is preferred, but validation
+    // depends on the system's connectivity probe: when the probe is
+    // blocked, strict private DNS fails, or a Wi-Fi<->cellular switch
+    // has not finished validating, a perfectly usable physical network
+    // is merely unvalidated. Reporting "no interface" then black-holes
+    // everything (connected but 0B / nodes unreachable), so fall back
+    // to the best unvalidated candidate (excluding captive portals,
+    // which cannot carry traffic yet) and only report none when no
+    // candidate exists at all. Within a tier the system default
     // network wins instead of whichever callback fired last.
+    //
+    // All monitor state is serialized on interfaceMonitorLock; the
+    // *Locked helpers below assume the caller holds it. The core
+    // listener is called while holding the lock so reports reach the
+    // core in selection order (the lock is reentrant if the core calls
+    // back synchronously on the same thread).
 
     private class NetCandidate(
         val network: Network,
@@ -721,6 +761,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         val index: Int,
         val expensive: Boolean,
         val validated: Boolean,
+        val captivePortal: Boolean,
         val score: Int
     )
 
@@ -756,16 +797,23 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             index = index,
             expensive = expensive,
             validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            captivePortal = caps.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL
+            ),
             score = score
         )
     }
 
-    private fun selectNetwork(requireValidated: Boolean): NetCandidate? {
+    private fun selectNetwork(
+        requireValidated: Boolean,
+        excludeCaptivePortal: Boolean = false
+    ): NetCandidate? {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return null
         val candidates = mutableListOf<NetCandidate>()
         for (network in cm.allNetworks) {
             val candidate = candidateFor(cm, network) ?: continue
             if (requireValidated && !candidate.validated) continue
+            if (excludeCaptivePortal && candidate.captivePortal) continue
             candidates.add(candidate)
         }
         if (candidates.isEmpty()) return null
@@ -780,7 +828,8 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         return candidates.maxByOrNull { it.score }
     }
 
-    private fun updateUnderlyingNetworks() {
+    /** Caller must hold [interfaceMonitorLock]. */
+    private fun updateUnderlyingNetworksLocked() {
         if (!tunEstablished) return
         val best = selectNetwork(requireValidated = false)
         if (best?.network == lastUnderlyingNetwork) return
@@ -798,103 +847,219 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    /**
+     * Best interface to report to the core: a VALIDATED candidate if
+     * one exists, otherwise the best unvalidated non-captive-portal
+     * candidate as a fallback, otherwise null (genuinely no usable
+     * physical network).
+     */
+    private fun selectDefaultInterface(): NetCandidate? =
+        selectNetwork(requireValidated = true)
+            ?: selectNetwork(requireValidated = false, excludeCaptivePortal = true)
+
+    /** Report to the core listener; never let a dead listener crash us. */
+    private fun notifyDefaultInterface(
+        listener: InterfaceUpdateListener,
+        name: String,
+        index: Int,
+        expensive: Boolean
+    ): Boolean = try {
+        listener.updateDefaultInterface(name, index, expensive, false)
+        true
+    } catch (e: Exception) {
+        CoreLog.w("updateDefaultInterface($name) failed: ${e.message}")
+        false
+    }
+
     private fun refreshDefaultInterface(reason: String, force: Boolean = false) {
-        updateUnderlyingNetworks()
+        interfaceMonitorLock.lock()
+        try {
+            refreshDefaultInterfaceLocked(reason, force)
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
+    }
+
+    /** Caller must hold [interfaceMonitorLock]. */
+    private fun refreshDefaultInterfaceLocked(reason: String, force: Boolean = false) {
+        updateUnderlyingNetworksLocked()
         val listener = interfaceListener ?: return
-        val best = selectNetwork(requireValidated = true)
+        val best = selectDefaultInterface()
         if (best == null) {
             if (force || lastReportedInterface != null) {
-                listener.updateDefaultInterface("", -1, false, false)
-                lastReportedInterface = null
-                CoreLog.w("no validated underlying network ($reason); reported none to core")
+                if (notifyDefaultInterface(listener, "", -1, false)) {
+                    lastReportedInterface = null
+                    lastReportedValidated = null
+                    CoreLog.w(
+                        "no usable underlying network ($reason); reported none to core"
+                    )
+                }
             }
             return
         }
+        // The validated flag is not passed to the core, so it is not
+        // part of the dedupe key: an interface becoming validated (or
+        // losing validation) must not trigger a redundant re-report
+        // that could reset core connections. Log the transition only.
         val key = "${best.name}|${best.index}|${best.expensive}"
         if (force || key != lastReportedInterface) {
-            listener.updateDefaultInterface(best.name, best.index, best.expensive, false)
-            lastReportedInterface = key
+            if (notifyDefaultInterface(listener, best.name, best.index, best.expensive)) {
+                lastReportedInterface = key
+                lastReportedValidated = best.validated
+                CoreLog.i(
+                    "default interface ${best.name} index=${best.index} " +
+                        "expensive=${best.expensive} validated=${best.validated}" +
+                        (if (best.validated) "" else " (fallback: no validated network)") +
+                        " ($reason)"
+                )
+            }
+            // On listener failure keep lastReportedInterface unchanged
+            // so the next refresh retries instead of assuming success.
+        } else if (best.validated != lastReportedValidated) {
+            lastReportedValidated = best.validated
             CoreLog.i(
-                "default interface ${best.name} index=${best.index} " +
-                    "expensive=${best.expensive} validated=true ($reason)"
+                "default interface ${best.name} validated=${best.validated}" +
+                    (if (best.validated) "" else " (fallback: no validated network)") +
+                    ", already reported ($reason)"
             )
         }
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        interfaceListener = listener
-        lastReportedInterface = null
-        val cm = getSystemService(ConnectivityManager::class.java)
-        unregisterNetworkCallbacks(cm)
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) =
-                refreshDefaultInterface("network available")
+        interfaceMonitorLock.lock()
+        try {
+            interfaceListener = listener
+            lastReportedInterface = null
+            lastReportedValidated = null
+            val cm = getSystemService(ConnectivityManager::class.java)
+            unregisterNetworkCallbacksLocked(cm)
+            if (cm != null) {
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) =
+                        refreshDefaultInterface("network available")
 
-            override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) =
-                refreshDefaultInterface("link properties changed")
+                    override fun onLinkPropertiesChanged(
+                        network: Network,
+                        lp: LinkProperties
+                    ) = refreshDefaultInterface("link properties changed")
 
-            override fun onCapabilitiesChanged(
-                network: Network,
-                caps: NetworkCapabilities
-            ) = refreshDefaultInterface("capabilities changed")
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        caps: NetworkCapabilities
+                    ) = refreshDefaultInterface("capabilities changed")
 
-            override fun onLost(network: Network) =
-                refreshDefaultInterface("network lost")
-        }
-        networkCallback = callback
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-        cm.registerNetworkCallback(request, callback)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // Also watch the system default network itself: when the
-            // default switches (Wi-Fi <-> cellular) re-run selection
-            // even if no per-network callback ordering makes it obvious.
-            val defaultCallback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) =
-                    refreshDefaultInterface("default network changed")
+                    override fun onLost(network: Network) =
+                        refreshDefaultInterface("network lost")
+                }
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                try {
+                    cm.registerNetworkCallback(request, callback)
+                    networkCallback = callback
+                } catch (e: Exception) {
+                    // e.g. callback limit reached. The core must still
+                    // get an initial interface report below; later
+                    // refreshes (clearDNSCache, next monitor start)
+                    // can still update it.
+                    CoreLog.w("registerNetworkCallback failed: ${e.message}")
+                    networkCallback = null
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Also watch the system default network itself: when
+                    // the default switches (Wi-Fi <-> cellular) re-run
+                    // selection even if no per-network callback ordering
+                    // makes it obvious.
+                    val defaultCallback =
+                        object : ConnectivityManager.NetworkCallback() {
+                            override fun onAvailable(network: Network) =
+                                refreshDefaultInterface("default network changed")
 
-                override fun onLost(network: Network) =
-                    refreshDefaultInterface("default network lost")
+                            override fun onLost(network: Network) =
+                                refreshDefaultInterface("default network lost")
 
-                override fun onCapabilitiesChanged(
-                    network: Network,
-                    caps: NetworkCapabilities
-                ) = refreshDefaultInterface("default capabilities changed")
+                            override fun onCapabilitiesChanged(
+                                network: Network,
+                                caps: NetworkCapabilities
+                            ) = refreshDefaultInterface(
+                                "default capabilities changed"
+                            )
+                        }
+                    try {
+                        cm.registerDefaultNetworkCallback(defaultCallback)
+                        defaultNetworkCallback = defaultCallback
+                    } catch (e: Exception) {
+                        CoreLog.w(
+                            "registerDefaultNetworkCallback failed: ${e.message}"
+                        )
+                        defaultNetworkCallback = null
+                    }
+                }
+            } else {
+                CoreLog.w("no ConnectivityManager; interface monitor not registered")
             }
-            defaultNetworkCallback = defaultCallback
-            try {
-                cm.registerDefaultNetworkCallback(defaultCallback)
-            } catch (e: Exception) {
-                CoreLog.w("registerDefaultNetworkCallback failed: ${e.message}")
-                defaultNetworkCallback = null
-            }
+            // Always report the current interface once, even if callback
+            // registration failed above.
+            refreshDefaultInterfaceLocked("monitor start", force = true)
+        } finally {
+            interfaceMonitorLock.unlock()
         }
-        refreshDefaultInterface("monitor start", force = true)
     }
 
-    private fun unregisterNetworkCallbacks(cm: ConnectivityManager) {
+    /** Caller must hold [interfaceMonitorLock]. */
+    private fun unregisterNetworkCallbacksLocked(cm: ConnectivityManager?) {
         networkCallback?.let {
             try {
-                cm.unregisterNetworkCallback(it)
+                cm?.unregisterNetworkCallback(it)
             } catch (_: Exception) {
             }
         }
         networkCallback = null
         defaultNetworkCallback?.let {
             try {
-                cm.unregisterNetworkCallback(it)
+                cm?.unregisterNetworkCallback(it)
             } catch (_: Exception) {
             }
         }
         defaultNetworkCallback = null
     }
 
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-        unregisterNetworkCallbacks(getSystemService(ConnectivityManager::class.java))
-        if (interfaceListener === listener) interfaceListener = null
+    /**
+     * Unregister callbacks and forget the listener. Caller must hold
+     * [interfaceMonitorLock].
+     */
+    private fun stopInterfaceMonitorLocked(reason: String) {
+        if (interfaceListener == null && networkCallback == null &&
+            defaultNetworkCallback == null
+        ) {
+            lastReportedInterface = null
+            lastReportedValidated = null
+            return
+        }
+        unregisterNetworkCallbacksLocked(
+            getSystemService(ConnectivityManager::class.java)
+        )
+        interfaceListener = null
         lastReportedInterface = null
+        lastReportedValidated = null
+        CoreLog.i("default interface monitor stopped ($reason)")
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+        interfaceMonitorLock.lock()
+        try {
+            if (interfaceListener !== listener) {
+                // A newer monitor has already replaced this one (or it
+                // was already cleaned up): a stale close must not
+                // unregister the current monitor's callbacks.
+                CoreLog.w("ignoring stale closeDefaultInterfaceMonitor")
+                return
+            }
+            stopInterfaceMonitorLocked("core close")
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
@@ -980,8 +1145,13 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         // to re-evaluate the underlying network and re-report the
         // default interface, forcing the core to drop stale bindings.
         CoreLog.i("clearDNSCache: refreshing underlying network / default interface")
-        lastUnderlyingNetwork = null
-        refreshDefaultInterface("clearDNSCache", force = true)
+        interfaceMonitorLock.lock()
+        try {
+            lastUnderlyingNetwork = null
+            refreshDefaultInterfaceLocked("clearDNSCache", force = true)
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
     }
 
     override fun sendNotification(notification: LibboxNotification) {

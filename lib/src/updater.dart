@@ -29,6 +29,20 @@ class UpdateDownloadCancel {
   }
 }
 
+/// Guards a dialog against being popped twice: the first
+/// [tryClose] wins, later calls are no-ops. A second pop would
+/// remove the page underneath the dialog (update-failure black
+/// screen, P1-1).
+class DialogGuard {
+  bool _open = true;
+  bool get isOpen => _open;
+  bool tryClose() {
+    if (!_open) return false;
+    _open = false;
+    return true;
+  }
+}
+
 class Updater {
   static const _channel = MethodChannel('com.portal02.cloud/update');
 
@@ -211,11 +225,18 @@ class Updater {
   /// running copy, replaces files in place and relaunches the app
   /// (see installer/02cloud.iss [Run] section). The caller must
   /// disconnect and exit right after this returns.
+  /// Installer log path, so a silent-install failure leaves a
+  /// trace the user/admin can look at.
+  static String get windowsInstallerLogPath =>
+      '${Directory.systemTemp.path}${Platform.pathSeparator}'
+      '02cloud-install.log';
+
   static Future<void> windowsLaunchInstaller(File setup) async {
-    await Process.start(setup.path, const [
+    await Process.start(setup.path, [
       '/SILENT',
       '/SUPPRESSMSGBOXES',
       '/NORESTART',
+      '/LOG=$windowsInstallerLogPath',
     ], mode: ProcessStartMode.detached);
   }
 }

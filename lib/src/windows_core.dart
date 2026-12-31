@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart' show rootBundle;
 
 import 'config_gen.dart';
+import 'sha256.dart';
 import 'core.dart';
 import 'windows_platform.dart';
 
@@ -47,6 +48,11 @@ class WindowsCore implements ProxyCore {
   int? _helperPid;
   int? _corePid;
   bool _coreExited = false;
+
+  /// True when the last start wanted TUN but UAC was declined and
+  /// we fell back to system proxy. AppState surfaces this loudly;
+  /// the fallback must never be silent (Windows P1-3).
+  bool fellBackToSystemProxy = false;
   Timer? _monitor;
 
   /// System-proxy ownership (proxy mode only).
@@ -119,13 +125,14 @@ class WindowsCore implements ProxyCore {
     required String clashSecret,
   }) async {
     if (_state == CoreState.running || _state == CoreState.starting) return;
+    fellBackToSystemProxy = false;
     _set(CoreState.starting);
     _lastError = null;
     try {
       await _ensureDirs();
       final coreExe = _findCoreExe();
       if (coreExe == null) {
-        throw CoreException('未找到核心组件 sing-box.exe，请重新安装 02 云');
+        throw CoreException('连接程序不见了，请重新安装 02 云');
       }
       await _rotateLog();
       _clashPort = await _probePort(SingBoxConfig.clashApiPort, fallbacks: 8);
@@ -137,9 +144,10 @@ class WindowsCore implements ProxyCore {
           await _startTun(buildConfig, clashSecret, coreExe);
         } on ElevationDeclined {
           if (pref == 'tun') {
-            throw CoreException('TUN 模式需要管理员权限，已取消连接');
+            throw CoreException('这种连接方式需要你授权，刚才点了「否」，已取消连接');
           }
           _appendLog('UAC declined; falling back to system-proxy mode');
+          fellBackToSystemProxy = true;
           await _startProxy(buildConfig, clashSecret, coreExe);
         }
       }
@@ -272,11 +280,11 @@ class WindowsCore implements ProxyCore {
         return;
       }
       if (_coreExited || await _helperGone()) {
-        throw CoreException(await _failureMessage('核心启动失败'));
+        throw CoreException(await _failureMessage('连接没启动起来'));
       }
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
-    throw CoreException(await _failureMessage('核心启动超时'));
+    throw CoreException(await _failureMessage('连接启动太久，已取消'));
   }
 
   Future<bool> _helperGone() async {
@@ -388,7 +396,7 @@ class WindowsCore implements ProxyCore {
       }
       if (!alive && _state == CoreState.running) {
         _monitor?.cancel();
-        _lastError = await _failureMessage('核心意外退出');
+        _lastError = await _failureMessage('连接意外断开了');
         _appendLog('core exited unexpectedly');
         await _restoreSystemProxy();
         await _deleteRuntimeFiles();
@@ -413,15 +421,16 @@ class WindowsCore implements ProxyCore {
     ({bool enabled, String server, String override}) restore = previous;
     if (previous.enabled && await _guardFile.exists()) {
       try {
-        final existingGuard =
-            (jsonDecode(await _guardFile.readAsString()) as Map)
-                .cast<String, dynamic>();
+        final existingGuard = (jsonDecode(
+          await _guardFile.readAsString(),
+        ) as Map).cast<String, dynamic>();
         final prevOurs = existingGuard['ours'] as String?;
         if (prevOurs != null && previous.server == prevOurs) {
           restore = (
             enabled: existingGuard['enabled'] == true,
             server: (existingGuard['server'] as String?) ?? '',
-            override: (existingGuard['override'] as String?) ?? previous.override,
+            override:
+                (existingGuard['override'] as String?) ?? previous.override,
           );
         }
       } catch (_) {}
@@ -446,7 +455,7 @@ class WindowsCore implements ProxyCore {
           : '<local>;localhost;127.*',
     );
     if (!ok) {
-      throw CoreException('设置系统代理失败');
+      throw CoreException('设置系统代理没成功，请重试');
     }
     _appendLog('system proxy set to $ours');
   }
@@ -549,7 +558,7 @@ class WindowsCore implements ProxyCore {
       ]).timeout(const Duration(seconds: 10));
       if (r.exitCode != 0) {
         final msg = sanitizeLog('${r.stderr}${r.stdout}').trim();
-        throw CoreException(msg.isEmpty ? '核心配置校验失败' : '核心配置校验失败：$msg');
+        throw CoreException(msg.isEmpty ? '连接设置有问题' : '连接设置有问题：$msg');
       }
     } on CoreException {
       rethrow;
@@ -619,17 +628,32 @@ class WindowsCore implements ProxyCore {
         File('${shipped.path}\\geosite-cn.srs').existsSync()) {
       return shipped.path;
     }
-    // Otherwise extract the bundled assets once.
+    // Otherwise extract the bundled assets, comparing hashes so a
+    // newer app's rule-sets replace old ones and a corrupt or
+    // half-written file heals itself (Windows P2-2). Writes are
+    // atomic (tmp + rename) so a crash mid-extract cannot leave a
+    // truncated .srs that breaks every connect.
     final dir = Directory('${_supportDir.path}\\rules');
     try {
       for (final name in ['geoip-cn.srs', 'geosite-cn.srs']) {
         final target = File('${dir.path}\\$name');
-        if (!await target.exists() || await target.length() == 0) {
-          final data = await rootBundle.load('assets/rules/$name');
-          await target.writeAsBytes(
-            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-            flush: true,
-          );
+        final data = await rootBundle.load('assets/rules/$name');
+        final bytes = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+        var upToDate = false;
+        if (await target.exists()) {
+          final existing = await target.readAsBytes();
+          upToDate =
+              existing.length == bytes.length &&
+              (Sha256()..add(existing)).digestHex() ==
+                  (Sha256()..add(bytes)).digestHex();
+        }
+        if (!upToDate) {
+          final tmp = File('${target.path}.tmp');
+          await tmp.writeAsBytes(bytes, flush: true);
+          await tmp.rename(target.path);
         }
       }
       return dir.path;

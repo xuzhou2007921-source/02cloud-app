@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import 'models.dart';
 
 /// Which inbound the generated config carries.
@@ -33,9 +35,16 @@ enum InboundKind { androidTun, windowsTun, windowsProxy }
 /// - Direct DNS has a backup server (direct-dns-backup): node
 ///   outbounds alternate their domain_resolver between the two direct
 ///   DoH servers so one dead resolver IP cannot take down every
-///   domain-hosted node, and direct-domain DNS rules evaluate the
-///   primary then fall back to the backup (sing-box 1.14
-///   evaluate/respond). default_domain_resolver stays direct-dns.
+///   domain-hosted node, and direct-domain plus geosite-cn DNS rules
+///   evaluate the primary then fall back to the backup (sing-box
+///   1.14 evaluate/respond). default_domain_resolver stays direct-dns.
+/// - Every delivered node is validated before it reaches the config:
+///   a node whose parameters sing-box would reject (bad flow/uTLS
+///   fingerprint/Reality key/short id/obfs type, empty credential,
+///   malformed host, ...) is dropped on its own — with a log line
+///   naming the node and the reason, never the credential — instead
+///   of making sing-box refuse the whole config and every node with
+///   it. Only when no valid node remains does build() throw.
 /// - Rule mode: private + geoip-cn/geosite-cn -> direct, rest -> proxy.
 ///   Global: everything -> proxy. Direct: everything -> direct.
 ///   Server-delivered direct domains only apply in rule mode; global
@@ -70,6 +79,242 @@ class SingBoxConfig {
   /// (Reality camouflage, CDN-fronted nodes) and must never silently
   /// turn verification off.
   static bool _needsInsecure(PortalNode n) => _truthy(n.params['insecure']);
+
+  /// uTLS fingerprints sing-box accepts (docs/configuration/shared/tls).
+  /// The legacy chrome_* values were removed in sing-box 1.10 and fall
+  /// back to chrome there, so they are accepted and normalized to
+  /// 'chrome' instead of dropping the node.
+  static const _utlsFingerprints = {
+    'chrome',
+    'firefox',
+    'edge',
+    'safari',
+    '360',
+    'qq',
+    'ios',
+    'android',
+    'random',
+    'randomized',
+  };
+  static const _legacyUtlsFingerprints = {
+    'chrome_psk',
+    'chrome_psk_shuffle',
+    'chrome_padding_psk_shuffle',
+    'chrome_pq',
+    'chrome_pq_psk',
+  };
+
+  static final _uuidRe = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+  static final _hexRe = RegExp(r'^[0-9a-fA-F]*$');
+  static final _hostnameRe = RegExp(r'^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.?$');
+
+  static bool _isValidIpv6(String s) {
+    if (!s.contains(':') || s.contains('%')) return false;
+    final halves = s.split('::');
+    if (halves.length > 2) return false;
+    // Counts 16-bit groups in one side; an embedded IPv4 tail counts
+    // as two groups. Returns -1 when malformed.
+    int groups(String part) {
+      if (part.isEmpty) return 0;
+      final pieces = part.split(':');
+      var count = 0;
+      for (var i = 0; i < pieces.length; i++) {
+        final piece = pieces[i];
+        if (piece.contains('.')) {
+          if (i != pieces.length - 1) return -1;
+          final octets = piece.split('.');
+          if (octets.length != 4) return -1;
+          for (final octet in octets) {
+            final value = int.tryParse(octet);
+            if (value == null || value < 0 || value > 255) return -1;
+          }
+          count += 2;
+        } else {
+          if (piece.isEmpty ||
+              piece.length > 4 ||
+              int.tryParse(piece, radix: 16) == null) {
+            return -1;
+          }
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    if (halves.length == 1) return groups(s) == 8;
+    final head = groups(halves[0]);
+    final tail = groups(halves[1]);
+    // '::' must stand for at least one all-zero group.
+    return head >= 0 && tail >= 0 && head + tail < 8;
+  }
+
+  /// Trims [raw] and returns it when it is a bare host sing-box can
+  /// dial: a hostname, an IPv4 literal, or an IPv6 literal (brackets
+  /// stripped). Anything carrying a scheme, a port, a path, userinfo
+  /// or whitespace returns null — delivered that way the node could
+  /// never connect, and some forms make sing-box reject the config.
+  static String? _normalizeHost(String raw) {
+    final host = raw.trim();
+    if (host.isEmpty ||
+        host.contains(RegExp(r'\s')) ||
+        host.contains('/') ||
+        host.contains(r'\') ||
+        host.contains('@') ||
+        host.contains('?') ||
+        host.contains('#') ||
+        host.contains('*')) {
+      return null;
+    }
+    if (host.startsWith('[')) {
+      final end = host.indexOf(']');
+      // Only a bare [ipv6] is accepted; '[ipv6]:port' carries a port.
+      if (end < 0 || end != host.length - 1) return null;
+      final inside = host.substring(1, end);
+      return _isValidIpv6(inside) ? inside : null;
+    }
+    if (host.contains('[') || host.contains(']')) return null;
+    final colons = ':'.allMatches(host).length;
+    if (colons == 1) return null; // host:port — port travels separately
+    if (colons >= 2) return _isValidIpv6(host) ? host : null;
+    return _hostnameRe.hasMatch(host) ? host : null;
+  }
+
+  /// Decodes a Reality public key (base64url or standard base64,
+  /// padded or not) and returns the canonical unpadded base64url
+  /// form sing-box expects, or null unless it decodes to exactly
+  /// 32 bytes (an X25519 public key).
+  static String? _normalizeRealityPublicKey(String raw) {
+    final value = raw.trim();
+    if (!RegExp(r'^[A-Za-z0-9+/_-]+={0,2}$').hasMatch(value)) return null;
+    final unpadded = value
+        .replaceAll('-', '+')
+        .replaceAll('_', '/')
+        .replaceAll('=', '');
+    if (unpadded.length % 4 == 1) return null;
+    final padded = unpadded.padRight(((unpadded.length + 3) ~/ 4) * 4, '=');
+    try {
+      final bytes = base64Decode(padded);
+      if (bytes.length != 32) return null;
+      return base64UrlEncode(bytes).replaceAll('=', '');
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// Validates one delivered node against everything [nodeOutbound]
+  /// would emit. Returns the node to use — protocol/host/params
+  /// normalized (trimmed, lower-cased where sing-box is
+  /// case-sensitive) so a merely untidy delivery still connects —
+  /// or a short reason code when the node must be dropped. Reasons
+  /// never contain the credential or other parameter values.
+  static ({PortalNode? node, String? reason}) _validateNode(PortalNode n) {
+    ({PortalNode? node, String? reason}) drop(String reason) =>
+        (node: null, reason: reason);
+
+    const reservedTags = {selectorTag, autoTag, 'direct', 'block'};
+    if (n.name.trim().isEmpty) return drop('empty name');
+    if (reservedTags.contains(n.name)) return drop('reserved name');
+    final protocol = n.protocol.trim().toLowerCase();
+    if (protocol != 'hysteria2' && protocol != 'vless') {
+      return drop('unknown protocol');
+    }
+    final host = _normalizeHost(n.host);
+    if (host == null) return drop('invalid host');
+    if (n.port < 1 || n.port > 65535) return drop('invalid port');
+    if (n.credential.trim().isEmpty) return drop('empty credential');
+
+    final params = Map<String, String>.of(n.params);
+    // SNI reaches tls.server_name on both protocols; a malformed one
+    // is a broken node, not something to pass through.
+    final sni = params['sni']?.trim() ?? '';
+    if (sni.isNotEmpty) {
+      final normalizedSni = _normalizeHost(sni);
+      if (normalizedSni == null) return drop('invalid sni');
+      params['sni'] = normalizedSni;
+    }
+
+    var credential = n.credential;
+    if (protocol == 'hysteria2') {
+      final obfs = params['obfs']?.trim().toLowerCase() ?? '';
+      if (obfs.isNotEmpty) {
+        // salamander is the only obfs type sing-box knows; anything
+        // else makes it refuse the whole config. It is useless
+        // without its password, so that pairing is required too.
+        if (obfs != 'salamander') return drop('unknown obfs type');
+        if ((params['obfs-password'] ?? '').isEmpty) {
+          return drop('obfs without password');
+        }
+        params['obfs'] = obfs;
+      }
+    } else {
+      // sing-box parses the VLESS uuid strictly; a non-UUID value
+      // fails the whole config, not just this node.
+      credential = n.credential.trim();
+      if (!_uuidRe.hasMatch(credential)) return drop('invalid uuid');
+      final flow = params['flow']?.trim() ?? '';
+      if (flow.isNotEmpty && flow != 'xtls-rprx-vision') {
+        return drop('unknown flow');
+      }
+      if (flow.isNotEmpty) params['flow'] = flow;
+      final fp = params['fp']?.trim().toLowerCase() ?? '';
+      if (fp.isNotEmpty) {
+        if (_legacyUtlsFingerprints.contains(fp)) {
+          params['fp'] = 'chrome';
+        } else if (_utlsFingerprints.contains(fp)) {
+          params['fp'] = fp;
+        } else {
+          return drop('unknown utls fingerprint');
+        }
+      }
+      final pbk = params['pbk']?.trim() ?? '';
+      final security = params['security']?.trim().toLowerCase() ?? '';
+      if (pbk.isEmpty) {
+        // Delivered as Reality but with no public key: emitting a
+        // plain-TLS outbound would silently never connect.
+        if (security == 'reality') return drop('reality without public key');
+      } else {
+        final normalizedPbk = _normalizeRealityPublicKey(pbk);
+        if (normalizedPbk == null) {
+          return drop('invalid reality public key');
+        }
+        params['pbk'] = normalizedPbk;
+        final sid = params['sid']?.trim() ?? '';
+        // Reality short_id is hex for at most 8 bytes; odd-length
+        // hex cannot decode at all.
+        if (sid.length > 16 || sid.length.isOdd || !_hexRe.hasMatch(sid)) {
+          return drop('invalid reality short id');
+        }
+        if (sid.isNotEmpty) params['sid'] = sid;
+      }
+    }
+
+    return (
+      node: PortalNode(
+        name: n.name,
+        protocol: protocol,
+        host: host,
+        port: n.port,
+        credential: credential,
+        params: params,
+      ),
+      reason: null,
+    );
+  }
+
+  static void _logDroppedNode(
+    String name,
+    String reason,
+    void Function(String nodeName, String reason)? onNodeDropped,
+  ) {
+    // Name and reason only — never the credential or parameter
+    // values. Control characters are flattened so a crafted node
+    // name cannot forge extra log lines.
+    final safeName = name.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ');
+    debugPrint('[02cloud] dropped invalid node "$safeName": $reason');
+    onNodeDropped?.call(name, reason);
+  }
 
   /// [domainResolver] — DNS server tag used to resolve this node's
   /// hostname. build() alternates nodes between the two direct DoH
@@ -135,6 +380,10 @@ class SingBoxConfig {
   /// so existing Android output is unchanged.
   /// [mixedPort] — listen port for [InboundKind.windowsProxy].
   /// [clashPort] — Clash API port (Windows probes for a free one).
+  /// [onNodeDropped] — called with the node name and a short reason
+  /// for every delivered node dropped as invalid (also logged via
+  /// debugPrint); lets the caller surface "a node was unusable"
+  /// without this pure generator knowing about UI.
   static Map<String, dynamic> build({
     required List<PortalNode> nodes,
     required RouteMode mode,
@@ -148,19 +397,29 @@ class SingBoxConfig {
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
     RoutingRules? routing,
+    void Function(String nodeName, String reason)? onNodeDropped,
   }) {
-    // Drop nodes that would make sing-box refuse the whole config
-    // (duplicate/reserved tag, empty host, bad port, unknown
-    // protocol) instead of letting one bad delivered node kill the
-    // tunnel for every node.
-    const reservedTags = {selectorTag, autoTag, 'direct', 'block'};
+    // Validate node by node and drop only the bad ones (duplicate/
+    // reserved tag, malformed host, bad port, unknown protocol,
+    // parameters sing-box would reject, ...) instead of letting one
+    // bad delivered node make sing-box refuse the whole config and
+    // kill the tunnel for every node. A later good node reusing a
+    // dropped node's name is still kept.
     final seenNames = <String>{};
-    final validNodes = nodes.where((n) {
-      if (n.name.isEmpty || reservedTags.contains(n.name)) return false;
-      if (n.host.isEmpty || n.port < 1 || n.port > 65535) return false;
-      if (n.protocol != 'hysteria2' && n.protocol != 'vless') return false;
-      return seenNames.add(n.name);
-    }).toList();
+    final validNodes = <PortalNode>[];
+    for (final delivered in nodes) {
+      final checked = _validateNode(delivered);
+      final node = checked.node;
+      if (node == null) {
+        _logDroppedNode(delivered.name, checked.reason!, onNodeDropped);
+        continue;
+      }
+      if (!seenNames.add(node.name)) {
+        _logDroppedNode(node.name, 'duplicate name', onNodeDropped);
+        continue;
+      }
+      validNodes.add(node);
+    }
     if (validNodes.isEmpty) {
       throw ArgumentError('no nodes');
     }
@@ -247,7 +506,26 @@ class SingBoxConfig {
         },
       if (mode == RouteMode.rule && proxyDomains.isNotEmpty)
         {'domain_suffix': proxyDomains, 'server': 'remote'},
-      if (hasRuleSets) {'rule_set': 'geosite-cn', 'server': 'direct-dns'},
+      // geosite-cn gets the same evaluate/respond/backup fallback
+      // as the direct domains above: with only the primary here, a
+      // dead 223.5.5.5 would leave every CN domain unresolvable in
+      // rule mode even though the backup resolver is healthy.
+      if (hasRuleSets) ...[
+        {
+          'rule_set': 'geosite-cn',
+          'action': 'evaluate',
+          'server': 'direct-dns',
+          'tag': 'geosite-cn-primary',
+          'timeout': '3s',
+        },
+        {
+          'rule_set': 'geosite-cn',
+          'match_response': 'geosite-cn-primary',
+          'response_rcode': 'NOERROR',
+          'action': 'respond',
+        },
+        {'rule_set': 'geosite-cn', 'server': 'direct-dns-backup'},
+      ],
       if (mode != RouteMode.direct)
         {
           'query_type': ['A', 'AAAA'],
@@ -417,6 +695,7 @@ class SingBoxConfig {
     int mixedPort = SingBoxConfig.mixedPort,
     int clashPort = clashApiPort,
     RoutingRules? routing,
+    void Function(String nodeName, String reason)? onNodeDropped,
   }) => jsonEncode(
     build(
       nodes: nodes,
@@ -431,6 +710,7 @@ class SingBoxConfig {
       mixedPort: mixedPort,
       clashPort: clashPort,
       routing: routing,
+      onNodeDropped: onNodeDropped,
     ),
   );
 }

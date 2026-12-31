@@ -28,7 +28,7 @@ const nodeB = PortalNode(
   protocol: 'vless',
   host: 'b.example.com',
   port: 2053,
-  credential: 'cred-b',
+  credential: '11111111-2222-3333-4444-555555555555',
   params: {},
 );
 const nodeAChanged = PortalNode(

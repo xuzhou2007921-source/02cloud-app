@@ -24,7 +24,7 @@ const nodes = [
       'security': 'reality',
       'sni': 'www.apple.com',
       'fp': 'chrome',
-      'pbk': 'fixture-public-key',
+      'pbk': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
       'sid': 'abcd',
       'flow': 'xtls-rprx-vision',
     },

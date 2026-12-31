@@ -12,7 +12,7 @@ import 'src/portal_api.dart';
 import 'src/updater.dart';
 import 'src/windows_platform.dart';
 
-const appVersion = '2.0.6';
+const appVersion = '2.0.7';
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -995,7 +995,17 @@ Future<void> _downloadAndInstall(
   final progress = ValueNotifier<(int, int)>((0, update.size));
   final cancel = UpdateDownloadCancel();
   // Download in the background of a progress dialog; the dialog is
-  // closed when the download finishes or fails.
+  // closed exactly once, when the download finishes or fails.
+  // dialogOpen guards every pop: a failure after the dialog was
+  // already closed must not pop the page underneath (P1-1).
+  final dialogGuard = DialogGuard();
+  void closeProgressDialog() {
+    if (!dialogGuard.tryClose()) return;
+    if (context.mounted) {
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+  }
+
   final downloadFuture = Updater.download(
     token,
     update,
@@ -1043,15 +1053,47 @@ Future<void> _downloadAndInstall(
   try {
     final file = await downloadFuture;
     if (!context.mounted) return;
-    Navigator.of(context, rootNavigator: true).pop(); // progress dialog
+    closeProgressDialog();
     if (_isWindows) {
-      _snack(context, '下载完成，正在安装，app 会自动重新打开');
-      if (s.connected) await s.storage.setResumeAfterUpdate(true);
-      // Graceful disconnect first: the stop-file makes the elevated
-      // helper stop sing-box itself and release its handles, and the
-      // system proxy is restored, before the installer replaces files.
-      await s.disconnect();
-      await Updater.windowsLaunchInstaller(file);
+      final wasConnected = s.connected;
+      if (wasConnected) await s.storage.setResumeAfterUpdate(true);
+      // Really disconnect first and confirm the core stopped:
+      // the elevated helper must release its files before the
+      // installer replaces them (Windows P1-2).
+      final stopped = await s.disconnectAndWait();
+      if (!stopped) {
+        await s.storage.setResumeAfterUpdate(false);
+        if (context.mounted) {
+          _snack(context, '没能断开连接，已取消安装。请先手动断开，再点检查更新。');
+        }
+        return;
+      }
+      // Remember what we are installing; if the next launch is
+      // still on this version, the install did not take and the
+      // user is told (see AppState.init).
+      await s.storage.setPendingUpdateVersion(update.version);
+      try {
+        await Updater.windowsLaunchInstaller(file);
+      } catch (_) {
+        await s.storage.setPendingUpdateVersion('');
+        await s.storage.setResumeAfterUpdate(false);
+        if (context.mounted) {
+          _snack(
+            context,
+            '安装包没能打开，更新取消。'
+            '${s.me?.clientConfig.updateFallbackHint ?? '请打开 02yun.top 登录后下载安装。'}',
+          );
+        }
+        if (wasConnected) {
+          try {
+            await s.connect();
+          } catch (_) {}
+        }
+        return;
+      }
+      if (context.mounted) {
+        _snack(context, '下载完成，正在安装，app 会自动重新打开');
+      }
       await WindowsPlatform.instance.exitApp();
     } else {
       // Package name + newer versionCode + same signing certificate
@@ -1091,20 +1133,27 @@ Future<void> _downloadAndInstall(
           return;
         }
         await s.storage.setResumeAfterUpdate(true);
-        await s.disconnect();
+        final stopped = await s.disconnectAndWait();
+        if (!stopped) {
+          await s.storage.setResumeAfterUpdate(false);
+          if (context.mounted) {
+            _snack(context, '没能断开连接，已取消安装。请先手动断开，再点检查更新。');
+          }
+          return;
+        }
       }
       await Updater.androidInstall(file);
     }
   } on PortalException catch (e) {
+    closeProgressDialog();
     if (!context.mounted) return;
-    Navigator.of(context, rootNavigator: true).pop();
     if (e.isAuth) {
       await s.markAuthExpired();
     }
     if (context.mounted) _snack(context, e.message);
   } catch (_) {
+    closeProgressDialog();
     if (!context.mounted) return;
-    Navigator.of(context, rootNavigator: true).pop();
     _snack(
       context,
       '更新失败，请稍后再试。${s.me?.clientConfig.updateFallbackHint ?? ''}',
@@ -1616,6 +1665,14 @@ class _HomeTab extends StatelessWidget {
           if (s.refreshError != null) ...[
             const SizedBox(height: 12),
             _RefreshErrorStrip(state: s),
+          ],
+          if (s.updateFailureNotice != null) ...[
+            const SizedBox(height: 12),
+            _AccountAlertStrip(message: s.updateFailureNotice!, severe: false),
+          ],
+          if (s.connected && s.transportNotice != null) ...[
+            const SizedBox(height: 12),
+            _AccountAlertStrip(message: s.transportNotice!, severe: false),
           ],
           const SizedBox(height: 30),
           Center(child: _PowerButton(state: s)),
@@ -2975,7 +3032,7 @@ class _MeTab extends StatelessWidget {
             child: _SettingRow(
               icon: Icons.info_outline,
               title: '关于 02 云',
-              subtitle: '版本 $appVersion · 核心 sing-box（GPL-3.0）',
+              subtitle: '版本 $appVersion · 开源组件 sing-box（GPL-3.0）',
               trailing: Icon(
                 Icons.chevron_right,
                 size: 19,
@@ -3091,7 +3148,7 @@ class _MeTab extends StatelessWidget {
             const SizedBox(height: 14),
             Text(
               '02 云官方客户端，登录账号自动导入订阅。\n\n'
-              '代理核心：sing-box（github.com/SagerNet/sing-box），'
+              '连接程序：sing-box（github.com/SagerNet/sing-box），'
               'GPL-3.0 开源协议。本应用源码在 02 云网站提供。',
               style: TextStyle(color: _muted(c), fontSize: 13.5, height: 1.45),
             ),
@@ -3301,7 +3358,7 @@ class _LogPageState extends State<LogPage> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 2, 20, 12),
                 child: Text(
-                  '已自动隐藏密码、令牌和节点地址，可放心复制发给管理员排查。',
+                  '已自动隐藏密码和节点地址，可放心复制发给管理员排查。',
                   style: TextStyle(color: _muted(context), fontSize: 12.5),
                 ),
               ),

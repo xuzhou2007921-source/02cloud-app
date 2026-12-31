@@ -51,7 +51,7 @@ class Storage {
       // Refuse to silently downgrade the login token to plaintext on
       // platforms with built-in secure storage (Android Keystore /
       // Windows DPAPI).
-      throw StateError('令牌加密存储失败，请重试');
+      throw StateError('登录信息保存失败，请重试');
     }
     if (enc != null) {
       await _prefs?.setString('token_enc', enc);
@@ -208,6 +208,20 @@ class Storage {
   bool get resumeAfterUpdate => _prefs?.getBool('resume_after_update') ?? false;
   Future<void> setResumeAfterUpdate(bool v) async =>
       _prefs?.setBool('resume_after_update', v);
+
+  /// Version an in-app Windows update was installing when the app
+  /// exited to let the installer run. At next launch, if the app
+  /// is still older than this, the install did not take and the
+  /// user is told instead of silently staying on the old version.
+  String get pendingUpdateVersion =>
+      _prefs?.getString('pending_update_version') ?? '';
+  Future<void> setPendingUpdateVersion(String v) async {
+    if (v.isEmpty) {
+      await _prefs?.remove('pending_update_version');
+    } else {
+      await _prefs?.setString('pending_update_version', v);
+    }
+  }
 
   static List<PortalNode> _parseNodes(String raw) {
     final decoded = jsonDecode(raw);

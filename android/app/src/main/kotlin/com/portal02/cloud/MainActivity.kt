@@ -231,25 +231,82 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /** Extract bundled geoip/geosite rule-sets to private storage. */
+    /**
+     * Extract bundled geoip/geosite rule-sets to private storage.
+     *
+     * Freshness is decided by SHA-256, not length: a new APK whose
+     * rule-set happens to have the same length as the extracted copy
+     * must still replace it, and a same-length corrupted copy (e.g.
+     * power loss mid-write) must self-heal instead of making every
+     * connect fail in the core. Rewrites are atomic (tmp file + fsync
+     * + rename) and verified by hash afterwards.
+     *
+     * Returns the directory path, or null on any failure so the Dart
+     * side can tell extraction failed (it decides how to warn/connect).
+     */
     private fun extractRuleSets(): String? {
         return try {
-            val dir = File(filesDir, "rules").apply { mkdirs() }
+            val dir = File(filesDir, "rules")
+            if (!dir.exists()) dir.mkdirs()
+            check(dir.isDirectory) { "rule-set dir unavailable" }
             for (name in listOf("geoip-cn.srs", "geosite-cn.srs")) {
                 val out = File(dir, name)
                 // Flutter assets live under flutter_assets/ in the APK.
-                assets.open("flutter_assets/assets/rules/$name").use { input ->
-                    val bytes = input.readBytes()
-                    if (!out.exists() || out.length() != bytes.size.toLong()) {
-                        val tmp = File(dir, "$name.tmp")
-                        tmp.writeBytes(bytes)
+                val bytes = assets.open("flutter_assets/assets/rules/$name")
+                    .use { it.readBytes() }
+                check(bytes.isNotEmpty()) { "empty bundled rule-set $name" }
+                val assetHash = sha256Hex(bytes)
+                val existingHash = if (out.isFile && out.length() > 0) {
+                    try {
+                        sha256Hex(out)
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                if (existingHash == assetHash) {
+                    CoreLog.init(this)
+                    CoreLog.i("rule-set $name up to date (hash match)")
+                    continue
+                }
+                val tmp = File(dir, "$name.tmp")
+                try {
+                    java.io.FileOutputStream(tmp).use { stream ->
+                        stream.write(bytes)
+                        stream.flush()
+                        stream.fd.sync()
+                    }
+                    if (!tmp.renameTo(out)) {
+                        // renameTo over an existing file should replace
+                        // it on Android; if it refuses, remove the stale
+                        // copy and retry rather than writing in place
+                        // (a partial in-place write is exactly the
+                        // corruption this is meant to heal).
+                        if (out.exists() && !out.delete()) {
+                            throw java.io.IOException(
+                                "cannot replace rule-set $name"
+                            )
+                        }
                         if (!tmp.renameTo(out)) {
-                            out.writeBytes(bytes)
-                            tmp.delete()
+                            throw java.io.IOException(
+                                "cannot install rule-set $name"
+                            )
                         }
                     }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
                 }
-                check(out.length() > 0) { "empty rule-set $name" }
+                check(out.length() == bytes.size.toLong() &&
+                    sha256Hex(out) == assetHash) {
+                    "rule-set $name hash mismatch after extract"
+                }
+                CoreLog.init(this)
+                CoreLog.i(
+                    "rule-set $name extracted " +
+                        if (existingHash == null) "(was missing/unreadable)"
+                        else "(hash changed)"
+                )
             }
             CoreLog.init(this)
             CoreLog.i("rule-sets ready in ${dir.absolutePath}")
@@ -259,6 +316,23 @@ class MainActivity : FlutterActivity() {
             CoreLog.e("rule-set extract failed", e)
             null
         }
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     /**

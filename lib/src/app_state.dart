@@ -175,6 +175,45 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   bool _takeoverAttempted = false;
   bool _disposed = false;
 
+  /// A connect/reconnect operation is in flight (holds [_opBusy]).
+  /// Core-state events during it must not trigger takeover or health
+  /// verdicts — the operation itself probes when the core is up
+  /// (v2.0.7: status checks racing ahead of the core).
+  bool _connectInProgress = false;
+
+  /// Logout requested while an operation holds the lock: the
+  /// in-flight connect must not leave a tunnel behind (P1-2).
+  bool _logoutPending = false;
+
+  /// When the core last reached running, and when an automatic
+  /// reconnect last fired — auto-reconnect cooldown bookkeeping so
+  /// a flapping probe cannot restart the core every few seconds
+  /// (2026-12-31 Windows log: 3 starts in 22s).
+  DateTime? _lastCoreStartedAt;
+  DateTime? _lastAutoReconnectAt;
+  Timer? _deferredHealTimer;
+  Timer? _deferredNodeReconnectTimer;
+
+  /// Recent reconnects (time + plain reason), newest last, kept in
+  /// memory for the log export header. No secrets, no addresses.
+  final List<({DateTime at, String reason})> reconnectHistory = [];
+
+  /// Persistent plain-language note about the active transport,
+  /// e.g. Windows fell back to system proxy after UAC was declined.
+  /// Shown on the home page while connected; never silent (P1-3).
+  String? transportNotice;
+
+  /// Set when a previous in-app Windows update apparently did not
+  /// take (still on the old version at next launch).
+  String? updateFailureNotice;
+
+  void _recordReconnect(String reason) {
+    reconnectHistory.add((at: DateTime.now(), reason: reason));
+    if (reconnectHistory.length > 8) {
+      reconnectHistory.removeRange(0, reconnectHistory.length - 8);
+    }
+  }
+
   void poke() => notifyListeners();
 
   bool get loggedIn => token != null;
@@ -304,6 +343,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (connected) {
       await _takeoverRunningCore();
     }
+    // Did the last in-app update actually take? If we are still
+    // older than the version the installer was installing, say so
+    // instead of silently staying on the old build.
+    final pendingUpdate = storage.pendingUpdateVersion;
+    if (pendingUpdate.isNotEmpty && appVersion.isNotEmpty) {
+      await storage.setPendingUpdateVersion('');
+      if (compareVersions(appVersion, pendingUpdate) < 0) {
+        updateFailureNotice =
+            '上次更新到 $pendingUpdate 没装上，现在还是 $appVersion。'
+            '可以再点一次「检查更新」，或打开 02yun.top 登录后下载安装。';
+      }
+    }
     final resume = storage.resumeAfterUpdate;
     if (resume) await storage.setResumeAfterUpdate(false);
     if (!connected &&
@@ -325,20 +376,23 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (s == CoreState.error) {
       health = HealthState.disconnected;
       unawaited(() async {
-        lastError = await core.lastError() ?? '核心启动失败';
+        lastError = await core.lastError() ?? '连接没启动起来';
         if (!_disposed) notifyListeners();
       }());
     } else if (s == CoreState.running) {
       lastError = null;
+      if (was != CoreState.running) _lastCoreStartedAt = DateTime.now();
       if (health == HealthState.disconnected ||
           health == HealthState.connecting) {
         health = HealthState.checking;
         healthMessage = '正在检查节点能不能用…';
       }
       _startPolling();
-      if (_clash == null && was != CoreState.running) {
+      if (_clash == null && was != CoreState.running && !_connectInProgress) {
         // Core running but this process has no control handle:
-        // restarted process, or an externally started core.
+        // restarted process, or an externally started core. During
+        // our own connect the handle is assigned right after start
+        // returns — racing takeover here caused false alarms.
         unawaited(_takeoverRunningCore());
       }
     } else if (s == CoreState.starting) {
@@ -354,6 +408,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       autoNow = null;
       latencyInfo = {};
       testingLatency = false;
+      transportNotice = null;
       _trafficTimer?.cancel();
       _healthTimer?.cancel();
     }
@@ -404,6 +459,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     _trafficTimer?.cancel();
     _healthTimer?.cancel();
     _nodesTimer?.cancel();
+    _deferredHealTimer?.cancel();
+    _deferredNodeReconnectTimer?.cancel();
     super.dispose();
   }
 
@@ -421,9 +478,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         // Account switch (P1-18): drop the previous account's nodes
         // BEFORE refreshing, and never keep its tunnel up. If the
         // refresh then fails, there are simply no nodes to misuse.
-        if (connected || transitioning) {
+        if (connected || transitioning || _opBusy) {
           try {
-            await disconnect();
+            await disconnectAndWait();
           } catch (_) {}
         }
         nodes = [];
@@ -459,11 +516,49 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> logout() async {
-    if (connected || transitioning) {
+  /// Disconnect and wait for the operation lock instead of being
+  /// turned away by it. Returns true only when the core is really
+  /// stopped. Used by logout and the update flow, where "probably
+  /// disconnected" is not good enough (P1-2, Windows P1-2).
+  Future<bool> disconnectAndWait() async {
+    // Wait for any in-flight connect/reconnect to finish first.
+    final deadline = DateTime.now().add(const Duration(seconds: 90));
+    while (_opBusy && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (_opBusy) {
+      // Still busy after a long wait: stop the core directly rather
+      // than leave a tunnel running behind the caller's back.
       try {
-        await disconnect();
+        await core.stop();
       } catch (_) {}
+      _syncCoreState();
+      return !connected && !transitioning;
+    }
+    _opBusy = true;
+    try {
+      if (connected || transitioning) {
+        await _disconnectInternal();
+      }
+    } finally {
+      _opBusy = false;
+      notifyListeners();
+    }
+    _syncCoreState();
+    return !connected && !transitioning;
+  }
+
+  Future<void> logout() async {
+    // P1-2: connecting holds the operation lock for a while; a
+    // logout in that window used to clear the login while the
+    // tunnel came up behind it, with no way to disconnect.
+    // Flag it, wait for the lock, then really stop the tunnel
+    // before clearing anything.
+    _logoutPending = true;
+    try {
+      await disconnectAndWait();
+    } finally {
+      _logoutPending = false;
     }
     final t = token;
     token = null;
@@ -620,10 +715,36 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         routingRules = incomingRules;
         await storage.saveRoutingRules(incomingRules);
       }
-      _emitNotice('节点有更新，正在自动重连');
-      if (_opBusy) {
+      // Cooldown: a node-change reconnect right after the last
+      // (re)connect is merged into one deferred reconnect instead
+      // of restarting the core again seconds later.
+      final lastAuto = _lastAutoReconnectAt;
+      if (!_opBusy &&
+          lastAuto != null &&
+          DateTime.now().difference(lastAuto) < const Duration(seconds: 30)) {
+        _emitNotice('节点有更新，稍后会自动重新连接一次');
+        _deferredNodeReconnectTimer?.cancel();
+        _deferredNodeReconnectTimer = Timer(const Duration(seconds: 30), () {
+          if (_disposed || !connected || _opBusy || token == null) return;
+          _opBusy = true;
+          unawaited(() async {
+            try {
+              _lastAutoReconnectAt = DateTime.now();
+              await _reconnectInternal(reason: '节点有更新（延后）');
+            } catch (_) {
+              health = HealthState.problem;
+              healthMessage = '节点更新后自动重连失败，请点重新连接';
+              _emitNotice('节点更新后自动重连失败，请点重新连接');
+            } finally {
+              _opBusy = false;
+              notifyListeners();
+            }
+          }());
+        });
+      } else if (_opBusy) {
         _emitNotice('正在处理上一次操作，节点更新将在下次连接时生效');
       } else {
+        _emitNotice('节点有更新，正在自动重连');
         _opBusy = true;
         try {
           await _reconnectInternal(reason: '节点有更新');
@@ -673,6 +794,21 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }) async {
     _syncCoreState();
     if (transitioning || connected) return;
+    _connectInProgress = true;
+    try {
+      await _connectInternalInner(
+        refreshFirst: refreshFirst,
+        healInline: healInline,
+      );
+    } finally {
+      _connectInProgress = false;
+    }
+  }
+
+  Future<void> _connectInternalInner({
+    required bool refreshFirst,
+    bool healInline = true,
+  }) async {
     lastError = null;
     if (refreshFirst && token != null) {
       final ok = await refresh(
@@ -682,6 +818,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       if (!ok && nodes.isNotEmpty && nodesVerified) {
         _emitNotice('没连上 02 云网站，先用上次的节点连接');
       }
+    }
+    if (_logoutPending) {
+      throw CoreException('正在退出登录，已取消连接');
     }
     if (authExpired || token == null) {
       throw CoreException('登录已过期，请先重新登录');
@@ -695,35 +834,79 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     final granted = await core.prepare();
     if (!granted) throw CoreException('需要允许 VPN 权限才能连接');
+    if (_logoutPending) {
+      throw CoreException('正在退出登录，已取消连接');
+    }
     _clashSecret = ClashApi.newSecret();
     // Persist before starting so a restarted process can take over
     // this exact core later (P0-3). Failure to persist only loses
     // takeover, never blocks connecting.
     await storage.saveClashSecret(_clashSecret!);
-    final ruleSetDir = await core.ruleSetDir();
+    var ruleSetDir = await core.ruleSetDir();
     final logPath = await core.logFilePath();
+    if (ruleSetDir == null && routeMode == RouteMode.rule) {
+      // Visible, not silent (P1-4): rule mode without the CN
+      // rule-sets sends domestic traffic through the node too.
+      _emitNotice('连接规则文件没准备好，这次国内网站也会走节点，可能会慢一点');
+    }
     health = HealthState.connecting;
     healthMessage = null;
     notifyListeners();
-    try {
-      await core.start(
-        (plan) => SingBoxConfig.buildJson(
-          nodes: nodes,
-          mode: routeMode,
-          clashSecret: _clashSecret!,
-          ruleSetDir: ruleSetDir,
-          logPath: logPath,
-          includePackages: storage.perAppPackages,
-          inbound: plan.inbound,
-          mixedPort: plan.mixedPort,
-          clashPort: plan.clashPort,
-          routing: routingRules,
-        ),
+
+    final droppedNodes = <String>[];
+    Future<void> startOnce(String? dir) => core.start(
+      (plan) => SingBoxConfig.buildJson(
+        nodes: nodes,
+        mode: routeMode,
         clashSecret: _clashSecret!,
-      );
+        ruleSetDir: dir,
+        logPath: logPath,
+        includePackages: storage.perAppPackages,
+        inbound: plan.inbound,
+        mixedPort: plan.mixedPort,
+        clashPort: plan.clashPort,
+        routing: routingRules,
+        onNodeDropped: (name, reason) {
+          if (!droppedNodes.contains(name)) droppedNodes.add(name);
+        },
+      ),
+      clashSecret: _clashSecret!,
+    );
+
+    try {
+      try {
+        await startOnce(ruleSetDir);
+      } on CoreException {
+        if (ruleSetDir == null || routeMode != RouteMode.rule) rethrow;
+        // Rule-set self-heal (P1-4): a corrupt .srs makes the core
+        // refuse the whole config. Retry once without rule-sets
+        // and say so, instead of failing every connect forever.
+        _emitNotice('连接规则文件可能损坏，已先不用它重新连接，国内网站可能会慢一点');
+        ruleSetDir = null;
+        _syncCoreState();
+        if (connected || transitioning) {
+          await core.stop();
+          _syncCoreState();
+        }
+        await startOnce(null);
+      }
+      if (droppedNodes.isNotEmpty) {
+        _emitNotice('节点「${droppedNodes.join('、')}」设置有问题，已跳过，其余节点照常连接');
+      }
       _appliedRoutingRules = routingRules;
       _clash = _clashFactory(_clashSecret!, core.clashPort);
       _takeoverAttempted = false;
+      _lastCoreStartedAt = DateTime.now();
+      // Windows UAC-declined fallback must never be silent.
+      final c = core;
+      if (c is WindowsCore && c.fellBackToSystemProxy) {
+        transportNotice =
+            '现在用的是系统代理方式（刚才授权时点了「否」），'
+            '有些应用可能不走 02 云。断开后重新连接、授权时点「是」，就能恢复全部应用都走。';
+        _emitNotice('已改用系统代理方式连接，有些应用可能不走 02 云');
+      } else {
+        transportNotice = null;
+      }
     } on CoreException catch (e) {
       lastError = e.message;
       health = HealthState.disconnected;
@@ -733,31 +916,39 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       rethrow;
     }
+    if (_logoutPending) {
+      // Logout arrived while connecting: do not leave the tunnel up.
+      await _disconnectInternal();
+      throw CoreException('正在退出登录，已断开连接');
+    }
     health = HealthState.checking;
     healthMessage = '正在检查节点能不能用…';
     notifyListeners();
     await _applySelectionAndProbe(healInline: healInline);
   }
 
-  /// Wait (briefly) for the control interface, apply the remembered
-  /// selection, then probe. Worst case a few seconds, not ~50s.
+  /// Wait for the core to answer, apply the remembered selection,
+  /// then probe. The core can take a few seconds to come up on a
+  /// slow device; judging failure before it is up caused false
+  /// 连接异常 + needless auto-reconnects, so wait up to ~10s and
+  /// even then stay in checking — the periodic health check makes
+  /// the final call with confirmation, not this first look.
   Future<void> _applySelectionAndProbe({bool healInline = false}) async {
     var ready = false;
-    for (var i = 0; i < 10; i++) {
+    for (var i = 0; i < 20; i++) {
       if (_clash != null && await _clash!.ping()) {
         ready = true;
         break;
       }
       if (!connected && !transitioning) return;
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
     }
     clashReachable = ready;
     if (!ready) {
-      health = HealthState.problem;
-      healthMessage = '连接已启动，但控制接口连不上，请点重新连接';
-      trafficError = true;
+      if (!connected && !transitioning) return;
+      health = HealthState.checking;
+      healthMessage = '连接启动有点慢，正在继续检查…';
       notifyListeners();
-      await _maybeAutoHeal(lockHeld: healInline);
       return;
     }
     if (selectedNode != 'auto') {
@@ -837,6 +1028,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     required String reason,
     bool healInline = true,
   }) async {
+    _recordReconnect(reason);
+    // Automatic reconnects on Windows TUN pop a UAC prompt out of
+    // nowhere; warn first so it is not a surprise (Windows P1-3).
+    if (Platform.isWindows &&
+        connected &&
+        transportLabel == 'TUN' &&
+        reason != '手动重新连接') {
+      _emitNotice('需要重新连接，马上会弹出 Windows 授权窗口，请点「是」');
+    }
     await _disconnectInternal();
     // Wait for a clean stop so Android VpnService does not race.
     if (coreState != CoreState.stopped) {
@@ -924,36 +1124,33 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _periodicHealthCheck() async {
-    if (!connected || _disposed) return;
+    if (!connected || _disposed || transitioning) return;
     if (_clash == null) {
-      await _takeoverRunningCore();
+      if (!_connectInProgress) await _takeoverRunningCore();
       return;
     }
-    final ok = await _clash!.ping();
-    clashReachable = ok;
-    if (!ok) {
-      trafficError = true;
-      if (health == HealthState.healthy || health == HealthState.checking) {
-        health = HealthState.problem;
-        healthMessage = '连接异常：控制接口连不上';
-        notifyListeners();
-        await _maybeAutoHeal();
-      }
-      return;
-    }
-    // Low-frequency latency refresh (about once a minute) so the
-    // numbers on screen cannot go silently stale (P1-12). A problem
-    // state re-probes every tick so recovery is noticed quickly.
-    if (hasProblem || _healthTick % 4 == 0) {
+    // A problem state re-probes every tick so recovery is noticed
+    // quickly; otherwise probe about once a minute so the numbers
+    // on screen cannot go silently stale (P1-12). _probeHealth
+    // confirms a failure before judging when we were healthy.
+    if (hasProblem || health == HealthState.checking || _healthTick % 4 == 0) {
       await _probeHealth();
+    } else {
+      final ok = await _clash!.ping();
+      clashReachable = ok;
+      if (!ok) await _probeHealth();
     }
   }
 
   Future<void> refreshTraffic() async {
     if (!connected) return;
     if (_clash == null) {
-      trafficError = true;
-      notifyListeners();
+      // During our own connect the handle appears moments later;
+      // do not flash a traffic error for that.
+      if (!_connectInProgress) {
+        trafficError = true;
+        notifyListeners();
+      }
       return;
     }
     try {
@@ -967,30 +1164,54 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (!_disposed) notifyListeners();
   }
 
+  bool _selectionOk(bool anyLatencyOk) => switch (routeMode) {
+    RouteMode.direct => true,
+    _ when selectedNode == 'auto' => anyLatencyOk,
+    _ => latencyInfo[selectedNode]?.status == LatencyStatus.ok,
+  };
+
   /// Probe through the current selection and update [health] plus
-  /// per-node [latencyInfo]. Success needs the Clash API reachable
-  /// AND a probe success for the selection in use (any node in
-  /// auto, the chosen node otherwise; direct mode only needs the
-  /// interface, since traffic bypasses nodes by design).
+  /// per-node [latencyInfo]. Success needs the core answering AND a
+  /// probe success for the selection in use (any node in auto, the
+  /// chosen node otherwise; direct mode only needs the core, since
+  /// traffic bypasses nodes by design).
+  ///
+  /// Anti-false-kill (2026-12-31 Windows log): when the connection
+  /// was healthy, one failed probe does not judge 连接异常 or
+  /// trigger an auto-reconnect — it re-probes once to confirm.
+  /// Two consecutive failures are required. A connection that was
+  /// never healthy (first probe after connect) is judged at once,
+  /// so a genuinely dead node still surfaces immediately.
   Future<bool> _probeHealth({
     bool allowHeal = true,
     bool healInline = false,
   }) async {
-    if (!connected) return false;
+    if (!connected || transitioning) return false;
     if (_clash == null) {
+      if (_connectInProgress) return false;
       health = HealthState.problem;
-      healthMessage = '连接异常：没法确认节点能不能用';
+      healthMessage = '连接出了问题，点重新连接试试';
       trafficError = true;
       notifyListeners();
       if (allowHeal) await _takeoverRunningCore();
       return false;
     }
-    final pingOk = await _clash!.ping();
+    final wasHealthy = health == HealthState.healthy;
+
+    var pingOk = await _clash!.ping();
+    if (!pingOk && wasHealthy && connected) {
+      // Confirm before judging: one dropped answer is not a death.
+      healthMessage = '刚才没测通，正在复测…';
+      notifyListeners();
+      await Future<void>.delayed(const Duration(seconds: 1));
+      if (!connected) return false;
+      pingOk = await _clash!.ping();
+    }
     clashReachable = pingOk;
     if (!pingOk) {
       trafficError = true;
       health = HealthState.problem;
-      healthMessage = '连接异常：控制接口连不上';
+      healthMessage = '连接出了问题，点重新连接试试';
       latencyInfo = {
         for (final n in nodes)
           n.name: LatencyInfo(
@@ -1003,14 +1224,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       if (allowHeal) await _maybeAutoHeal(lockHeld: healInline);
       return false;
     }
-    final ok = await refreshLatency();
+
+    var ok = await refreshLatency();
     if (!connected) return false;
-    final selectionOk = switch (routeMode) {
-      RouteMode.direct => true,
-      _ when selectedNode == 'auto' => ok,
-      _ => latencyInfo[selectedNode]?.status == LatencyStatus.ok,
-    };
-    if (selectionOk) {
+    if (!_selectionOk(ok) && wasHealthy) {
+      healthMessage = '刚才没测通，正在复测…';
+      notifyListeners();
+      await Future<void>.delayed(const Duration(seconds: 1));
+      if (!connected) return false;
+      ok = await refreshLatency();
+      if (!connected) return false;
+    }
+    if (_selectionOk(ok)) {
       health = HealthState.healthy;
       healthMessage = null;
       lastProbeOkAt = DateTime.now();
@@ -1026,15 +1251,39 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     return false;
   }
 
-  /// P0-5 Dart-side self-healing: one automatic reconnect per
-  /// failure episode; after that, stop and tell the user plainly
-  /// instead of looping.
+  /// Self-healing: one automatic reconnect per failure episode,
+  /// plus a cooldown — if an automatic reconnect already fired in
+  /// the last minute, merge into one deferred retry instead of
+  /// restarting the core again seconds later. Manual reconnect is
+  /// never limited by this.
   Future<void> _maybeAutoHeal({bool lockHeld = false}) async {
     if (_autoHealAttempted || _healing || !connected) return;
     if (_opBusy && !lockHeld) return;
     if (token == null || nodes.isEmpty || !nodesVerified) return;
+    final lastAuto = _lastAutoReconnectAt;
+    if (lastAuto != null &&
+        DateTime.now().difference(lastAuto) < const Duration(seconds: 60)) {
+      // Cooldown: do not restart again right away. Re-check once
+      // the cooldown ends; if still broken, heal then.
+      _autoHealAttempted = true;
+      healthMessage ??= '连接出了问题，稍后会自动再试一次，也可以点重新连接';
+      notifyListeners();
+      _deferredHealTimer?.cancel();
+      final remaining =
+          const Duration(seconds: 60) - DateTime.now().difference(lastAuto);
+      _deferredHealTimer = Timer(
+        remaining.isNegative ? Duration.zero : remaining,
+        () {
+          if (_disposed || !connected || !hasProblem) return;
+          _autoHealAttempted = false;
+          unawaited(_maybeAutoHeal());
+        },
+      );
+      return;
+    }
     _autoHealAttempted = true;
     _healing = true;
+    _lastAutoReconnectAt = DateTime.now();
     if (!lockHeld) _opBusy = true;
     _emitNotice('连接不通，正在自动重新连接一次');
     try {
@@ -1316,12 +1565,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// size. Throws (plain language) when reading fails (P1-14).
   Future<String> fetchLogs() async {
     final body = await core.fetchLogs();
+    String two(int v) => v.toString().padLeft(2, '0');
+    String stamp(DateTime t) =>
+        '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
     return formatLogExport(
       appVersion: appVersion.isEmpty ? '未知' : appVersion,
       time: DateTime.now(),
       nodeLabel: currentNodeLabel,
       modeLabel: routeMode.label,
       healthLabel: healthLabel,
+      healthMessage: healthMessage,
+      transportLabel: transportLabel,
+      latencyLines: [
+        for (final n in nodes)
+          '${n.name}：${latencyLabel(latencyInfo[n.name], testing: testingLatency)}',
+      ],
+      reconnectLines: [
+        for (final r in reconnectHistory) '${stamp(r.at)} ${r.reason}',
+      ],
+      coreStartedLabel: _lastCoreStartedAt == null
+          ? null
+          : stamp(_lastCoreStartedAt!),
       body: body,
     );
   }

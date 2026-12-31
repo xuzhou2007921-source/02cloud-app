@@ -5,6 +5,9 @@ import 'package:cloud/src/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // Fixture nodes only — fake credentials, never real ones.
+// 32 zero bytes, unpadded base64url: a syntactically valid Reality
+// public key that is not any real node's key.
+const fixturePbk = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const hy2 = PortalNode(
   name: '新加坡—01',
   protocol: 'hysteria2',
@@ -23,7 +26,7 @@ const reality = PortalNode(
     'security': 'reality',
     'sni': 'www.apple.com',
     'fp': 'chrome',
-    'pbk': 'fixture-public-key',
+    'pbk': fixturePbk,
     'sid': 'abcd',
     'flow': 'xtls-rprx-vision',
   },
@@ -107,7 +110,7 @@ void main() {
     expect((tls['utls'] as Map)['fingerprint'], 'chrome');
     final r = tls['reality'] as Map;
     expect(r['enabled'], isTrue);
-    expect(r['public_key'], 'fixture-public-key');
+    expect(r['public_key'], fixturePbk);
     expect(r['short_id'], 'abcd');
   });
 
@@ -356,7 +359,7 @@ void main() {
     final tls = o['tls'] as Map<String, dynamic>;
     expect(tls.containsKey('insecure'), isFalse);
     expect((tls['reality'] as Map)['enabled'], isTrue);
-    expect((tls['reality'] as Map)['public_key'], 'fixture-public-key');
+    expect((tls['reality'] as Map)['public_key'], fixturePbk);
     // Plain TLS vless with differing SNI: still verified.
     const tlsNode = PortalNode(
       name: 'tls-node',
@@ -440,7 +443,7 @@ void main() {
           protocol: protocol,
           host: host,
           port: port,
-          credential: 'fixture',
+          credential: '00000000-0000-4000-8000-000000000009',
           params: const {},
         );
     final c = SingBoxConfig.build(
