@@ -575,13 +575,33 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   // ------------------------------------------------------ login/out
 
-  Future<void> login(String username, String password) async {
+  Future<void> login(String username, String password) =>
+      _authenticate(() => api.login(username.trim(), password));
+
+  /// Register in-app (invite code + QQ email) and land logged in:
+  /// PortalApi.register already chained the client login, so the
+  /// rest is exactly the login path.
+  Future<void> register({
+    required String inviteCode,
+    required String qqEmail,
+    required String username,
+    required String password,
+  }) => _authenticate(
+    () => api.register(
+      inviteCode: inviteCode,
+      qqEmail: qqEmail,
+      username: username,
+      password: password,
+    ),
+  );
+
+  Future<void> _authenticate(Future<LoginResult> Function() attempt) async {
     _logoutPending = false;
     busy = true;
     loadError = null;
     notifyListeners();
     try {
-      final r = await api.login(username.trim(), password);
+      final r = await attempt();
       final previousUser = storage.username;
       final sameUser = previousUser != null && previousUser == r.username;
       if (!sameUser) {
@@ -1506,6 +1526,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (_opBusy) {
       throw CoreException('正在处理上一次操作，请稍等再切换');
     }
+    // Crossing the 直连/走节点 boundary changes the generated
+    // DNS/QUIC rules for this group (direct-DNS trio + QUIC kept,
+    // vs fakeip/remote + QUIC reject), which a selector switch
+    // alone cannot recompute (Grok v3.0.0 review). Remember it so
+    // the core is reconnected once below with a fresh config;
+    // node-to-node and auto switches stay instant.
+    final crossesDirectBoundary =
+        connected &&
+        routeMode == RouteMode.rule &&
+        !group.isDefaultGroup &&
+        (selectionForGroup(group) == StrategyGroup.directSelection) !=
+            (selection == StrategyGroup.directSelection);
     if (connected) {
       if (_clash == null) {
         throw CoreException('现在没法切换，请先重新连接');
@@ -1529,7 +1561,23 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       await storage.setSelectedNode(selection);
     }
     notifyListeners();
-    if (connected && group.isDefaultGroup) {
+    if (crossesDirectBoundary) {
+      _opBusy = true;
+      try {
+        await _reconnectInternal(reason: '策略组切换直连/走节点');
+        if (!connected || !clashReachable) {
+          throw CoreException('切换后连接没恢复');
+        }
+        _emitNotice('「$groupName」已切换并生效');
+      } catch (_) {
+        health = HealthState.problem;
+        healthMessage = '「$groupName」已保存，但重新连接没成功，请点重新连接';
+        _emitNotice(healthMessage!);
+      } finally {
+        _opBusy = false;
+        notifyListeners();
+      }
+    } else if (connected && group.isDefaultGroup) {
       await _probeHealth();
     }
   }

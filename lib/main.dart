@@ -14,21 +14,21 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+300`. Same-version
+/// Build number, matching pubspec's `+301`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 300;
+const appBuild = 301;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
 bool get _isWindows => Platform.isWindows;
 
 const _gradient = LinearGradient(
-  colors: [Color(0xFF3D7BFF), Color(0xFF7B5CFF)],
+  colors: [Color(0xFFD6336C), Color(0xFFE14B78)],
   begin: Alignment.topLeft,
   end: Alignment.bottomRight,
 );
-const _accent = Color(0xFF5B6CFF);
+const _accent = Color(0xFFE14B78);
 const _greenDark = Color(0xFF22C55E);
 const _greenLight = Color(0xFF047857);
 const _amberDark = Color(0xFFF59E0B);
@@ -50,7 +50,7 @@ void main() {
 
 bool _isDark(BuildContext c) => Theme.of(c).brightness == Brightness.dark;
 Color _surface(BuildContext c) =>
-    _isDark(c) ? const Color(0xFF1B1B28) : Colors.white;
+    _isDark(c) ? const Color(0xFF2A1A22) : Colors.white;
 Color _muted(BuildContext c) => Theme.of(c).colorScheme.onSurfaceVariant;
 
 SystemUiOverlayStyle _overlayStyle(BuildContext c) => SystemUiOverlayStyle(
@@ -126,23 +126,38 @@ class _CloudAppState extends State<CloudApp> {
 
   ThemeData _theme(Brightness b) {
     final dark = b == Brightness.dark;
-    final scheme = ColorScheme.fromSeed(seedColor: _accent, brightness: b);
+    final scheme = ColorScheme.fromSeed(seedColor: _accent, brightness: b)
+        .copyWith(
+          primary: _accent,
+          onSurface: dark ? const Color(0xFFF7E8ED) : const Color(0xFF2B1E24),
+          onSurfaceVariant: dark
+              ? const Color(0xFFC4A3AE)
+              : const Color(0xFF8A6B74),
+          outlineVariant: dark
+              ? const Color(0xFF452733)
+              : const Color(0xFFF3D3DC),
+        );
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
       scaffoldBackgroundColor: dark
-          ? const Color(0xFF101018)
-          : const Color(0xFFF6F7FB),
+          ? const Color(0xFF1D1117)
+          : const Color(0xFFFFF5F7),
       splashFactory: InkSparkle.splashFactory,
       cardTheme: CardThemeData(
         elevation: 0,
-        color: dark ? const Color(0xFF1B1B28) : Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        color: dark ? const Color(0xFF2A1A22) : Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(
+            color: dark ? const Color(0xFF452733) : const Color(0xFFF3D3DC),
+          ),
+        ),
         margin: EdgeInsets.zero,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: dark ? const Color(0xFF1E1E2C) : const Color(0xFFF0F1F7),
+        fillColor: dark ? const Color(0xFF33202A) : const Color(0xFFFBE7ED),
         hintStyle: TextStyle(color: scheme.onSurfaceVariant),
         prefixIconColor: scheme.onSurfaceVariant,
         border: OutlineInputBorder(
@@ -173,10 +188,10 @@ class _CloudAppState extends State<CloudApp> {
       ),
       dialogTheme: DialogThemeData(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        backgroundColor: dark ? const Color(0xFF1E1E2C) : Colors.white,
+        backgroundColor: dark ? const Color(0xFF33202A) : Colors.white,
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: dark ? const Color(0xFF1E1E2C) : Colors.white,
+        backgroundColor: dark ? const Color(0xFF33202A) : Colors.white,
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
         ),
@@ -185,8 +200,8 @@ class _CloudAppState extends State<CloudApp> {
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: dark
-            ? const Color(0xFF2A2A3C)
-            : const Color(0xFF23232F),
+            ? const Color(0xFF3D2430)
+            : const Color(0xFF2B1E24),
         contentTextStyle: const TextStyle(color: Colors.white, fontSize: 14),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         insetPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
@@ -210,7 +225,7 @@ class _CloudAppState extends State<CloudApp> {
     return AnimatedBuilder(
       animation: state,
       builder: (context, _) {
-        final mode = switch (state.ready ? state.storage.themeMode : 'system') {
+        final mode = switch (state.ready ? state.storage.themeMode : 'light') {
           'light' => ThemeMode.light,
           'dark' => ThemeMode.dark,
           _ => ThemeMode.system,
@@ -746,12 +761,268 @@ class _LoginPageState extends State<LoginPage> {
                         style: TextStyle(color: _muted(context), fontSize: 14),
                       ),
                       TextButton(
-                        onPressed: () => launchUrl(
-                          Uri.parse('https://02yun.top'),
-                          mode: LaunchMode.externalApplication,
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => RegisterPage(state: s),
+                          ),
                         ),
                         child: const Text(
                           '使用邀请码注册',
+                          style: TextStyle(
+                            color: _accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// In-app registration: invite code + QQ email, same checks as
+/// the website. Success logs straight in (AppState.register) and
+/// pops back to the root, which is now the home page.
+class RegisterPage extends StatefulWidget {
+  final AppState state;
+  const RegisterPage({super.key, required this.state});
+  @override
+  State<RegisterPage> createState() => _RegisterPageState();
+}
+
+class _RegisterPageState extends State<RegisterPage> {
+  final _invite = TextEditingController();
+  final _qq = TextEditingController();
+  final _user = TextEditingController();
+  final _pass = TextEditingController();
+  final _pass2 = TextEditingController();
+  bool _showPass = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    for (final c in [_invite, _qq, _user, _pass, _pass2]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _register() async {
+    final problem = validateRegistration(
+      inviteCode: _invite.text,
+      qqEmail: _qq.text,
+      username: _user.text,
+      password: _pass.text,
+      confirmPassword: _pass2.text,
+    );
+    if (problem != null) {
+      setState(() => _error = problem);
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _error = null);
+    try {
+      await widget.state.register(
+        inviteCode: _invite.text,
+        qqEmail: _qq.text,
+        username: _user.text,
+        password: _pass.text,
+      );
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    } on PortalException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    }
+  }
+
+  Widget _field(
+    int index,
+    TextEditingController controller, {
+    required String hint,
+    required IconData icon,
+    bool obscure = false,
+    TextInputType? keyboardType,
+    List<String>? autofillHints,
+    TextInputAction action = TextInputAction.next,
+    VoidCallback? onSubmitted,
+    Widget? suffix,
+  }) {
+    return _FadeIn(
+      index: index,
+      child: TextField(
+        controller: controller,
+        autocorrect: false,
+        obscureText: obscure,
+        keyboardType: keyboardType,
+        autofillHints: autofillHints,
+        textInputAction: action,
+        onSubmitted: onSubmitted == null ? null : (_) => onSubmitted(),
+        style: const TextStyle(fontSize: 16),
+        decoration: InputDecoration(
+          hintText: hint,
+          prefixIcon: Icon(icon, size: 21),
+          suffixIcon: suffix,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.state;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: _overlayStyle(context),
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          title: const Text(
+            '注册账号',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          ),
+        ),
+        body: SafeArea(
+          child: SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(
+              28,
+              20,
+              28,
+              28 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+            child: _DesktopCenter(
+              maxWidth: 420,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _FadeIn(
+                    child: Text(
+                      '填邀请码和 QQ 邮箱就能注册，注册完直接登录。',
+                      style: TextStyle(color: _muted(context), fontSize: 14.5),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  _field(
+                    1,
+                    _invite,
+                    hint: '邀请码',
+                    icon: Icons.confirmation_number_outlined,
+                  ),
+                  const SizedBox(height: 13),
+                  _field(
+                    2,
+                    _qq,
+                    hint: 'QQ 邮箱（数字@qq.com）',
+                    icon: Icons.mail_outline,
+                    keyboardType: TextInputType.emailAddress,
+                    autofillHints: const [AutofillHints.email],
+                  ),
+                  const SizedBox(height: 13),
+                  _field(
+                    3,
+                    _user,
+                    hint: '用户名（3-20 位字母、数字或下划线）',
+                    icon: Icons.person_outline,
+                    autofillHints: const [AutofillHints.newUsername],
+                  ),
+                  const SizedBox(height: 13),
+                  _field(
+                    4,
+                    _pass,
+                    hint: '密码（至少 8 位）',
+                    icon: Icons.lock_outline,
+                    obscure: !_showPass,
+                    autofillHints: const [AutofillHints.newPassword],
+                    suffix: IconButton(
+                      icon: Icon(
+                        _showPass
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        size: 21,
+                      ),
+                      onPressed: () => setState(() => _showPass = !_showPass),
+                    ),
+                  ),
+                  const SizedBox(height: 13),
+                  _field(
+                    5,
+                    _pass2,
+                    hint: '再输入一次密码',
+                    icon: Icons.lock_outline,
+                    obscure: !_showPass,
+                    action: TextInputAction.done,
+                    onSubmitted: _register,
+                  ),
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOut,
+                    child: _error == null
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(top: 14),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 11,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _redOf(context).withValues(
+                                  alpha: _isDark(context) ? .16 : .09,
+                                ),
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.error_outline,
+                                    size: 18,
+                                    color: _redOf(context),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      _error!,
+                                      style: TextStyle(
+                                        color: _redOf(context),
+                                        fontSize: 13.5,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                  ),
+                  const SizedBox(height: 22),
+                  _FadeIn(
+                    index: 6,
+                    child: GradientButton(
+                      label: s.busy ? '注册中…' : '注册并登录',
+                      loading: s.busy,
+                      onPressed: s.busy ? null : _register,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '已经有账号？',
+                        style: TextStyle(color: _muted(context), fontSize: 14),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text(
+                          '去登录',
                           style: TextStyle(
                             color: _accent,
                             fontWeight: FontWeight.w600,
@@ -1316,7 +1587,7 @@ class _SideRail extends StatelessWidget {
     return Container(
       width: 216,
       decoration: BoxDecoration(
-        color: dark ? const Color(0xFF171722) : Colors.white,
+        color: dark ? const Color(0xFF24141D) : Colors.white,
         border: Border(
           right: BorderSide(
             color: dark
@@ -1473,7 +1744,7 @@ class _BottomBar extends StatelessWidget {
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     return Container(
       decoration: BoxDecoration(
-        color: dark ? const Color(0xFF171722) : Colors.white,
+        color: dark ? const Color(0xFF24141D) : Colors.white,
         border: Border(
           top: BorderSide(
             color: dark
@@ -2586,7 +2857,7 @@ class _ModeSegmented extends StatelessWidget {
       height: 46,
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: dark ? const Color(0xFF1E1E2C) : const Color(0xFFECEEF6),
+        color: dark ? const Color(0xFF33202A) : const Color(0xFFFBE7ED),
         borderRadius: BorderRadius.circular(23),
       ),
       child: LayoutBuilder(
@@ -2603,7 +2874,7 @@ class _ModeSegmented extends StatelessWidget {
                 width: itemW,
                 child: Container(
                   decoration: BoxDecoration(
-                    color: dark ? const Color(0xFF2C2C40) : Colors.white,
+                    color: dark ? const Color(0xFF452733) : Colors.white,
                     borderRadius: BorderRadius.circular(19),
                     boxShadow: [
                       BoxShadow(
@@ -2633,7 +2904,7 @@ class _ModeSegmented extends StatelessWidget {
                               color: m == value
                                   ? (_isDark(context)
                                         ? Colors.white
-                                        : const Color(0xFF23232F))
+                                        : const Color(0xFF2B1E24))
                                   : _muted(context),
                             ),
                             child: Text(m.label),
@@ -2919,7 +3190,7 @@ class _StrategyGroupsPage extends StatelessWidget {
                   children: [
                     Text(
                       '把网站分成几类，每类可以单独选走哪个节点，或者直连。'
-                      '点一行就能换，连接中换也马上生效，不用断开重连。',
+                      '点一行就能换。连接中换节点马上生效；换成直连或从直连换回来时会自动重新连接一次。',
                       style: TextStyle(
                         color: _muted(context),
                         fontSize: 13.5,

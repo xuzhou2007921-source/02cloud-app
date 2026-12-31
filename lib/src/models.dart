@@ -269,10 +269,16 @@ class StrategyGroup {
 /// on its own without taking the rest down.
 class RoutingRules {
   static const List<String> mandatoryDirectDomains = ['02yun.top'];
+  // Group limits mirror the website validator
+  // (validate_routing_groups: 20 groups, 500 domains, 500 CIDRs,
+  // 64-char names) so a list the website accepts is never silently
+  // truncated here. Reserved names stay dropped client-side even
+  // though the website does not check them yet: 'proxy'/'direct'/
+  // 'auto'/'block' would collide with sing-box outbound tags.
   static const int maxDomainsPerList = 200;
-  static const int maxGroups = 32;
+  static const int maxGroups = 20;
   static const int maxDomainsPerGroup = 500;
-  static const int maxCidrsPerGroup = 200;
+  static const int maxCidrsPerGroup = 500;
 
   /// Selector/outbound tags a group name must never collide with.
   static const Set<String> _reservedGroupNames = {
@@ -607,7 +613,7 @@ class RoutingRules {
     final out = <StrategyGroup>[];
     for (final group in raw) {
       final name = group.name.trim();
-      if (name.isEmpty || name.length > 32) continue;
+      if (name.isEmpty || name.length > 64) continue;
       if (name.contains(RegExp(r'[\x00-\x1f\x7f]'))) continue;
       if (_reservedGroupNames.contains(name)) continue;
       if (seen.contains(name)) continue;
@@ -758,20 +764,22 @@ class RoutingRules {
 
   /// True when [incoming] represents a newer or modified server rule set.
   ///
-  /// Groups are judged by content alone, never by version: the
-  /// server started delivering `groups` without bumping
-  /// rules_version, so a same-version response that only adds or
-  /// changes groups must still apply (and hot-reload a live
-  /// tunnel) instead of waiting for an unrelated rule edit.
+  /// Monotonic-version guard first: a lower incoming version is
+  /// stale (an out-of-order response) and nothing in it applies —
+  /// groups included — or an old response would overwrite newer
+  /// rules. A server rollback must bump the version.
   ///
-  /// The manual lists keep the monotonic-version guard: a lower
-  /// incoming version is stale (an out-of-order response) and its
-  /// lists are never applied — a server rollback must bump the
-  /// version. At equal version (including both 0, when the server
-  /// does not version its lists) a domain change still applies.
+  /// At equal version groups are judged by content: the server
+  /// started delivering `groups` without bumping rules_version, so
+  /// a same-version response that only adds or changes groups must
+  /// still apply (and hot-reload a live tunnel). Equal version
+  /// (including both 0) with a domain change also applies.
   bool shouldApplyUpdate(RoutingRules incoming) {
-    if (!sameGroupsAs(incoming)) return true;
+    // A lower version is always stale — groups included. Without
+    // this first, an out-of-order old response whose groups differ
+    // would overwrite newer rules (Grok v3.0.0 review).
     if (incoming.rulesVersion < rulesVersion) return false;
+    if (!sameGroupsAs(incoming)) return true;
     if (incoming.rulesVersion > rulesVersion) return true;
     return !sameDomainsAs(incoming);
   }

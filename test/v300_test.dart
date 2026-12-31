@@ -706,16 +706,26 @@ void main() {
       );
     });
 
-    test('connected switch goes through clash API, no restart', () async {
+    test('connected switch: node change instant, direct crossing '
+        'reconnects to recompute DNS/QUIC (301)', () async {
       final m = await makeState(core: FakeCore(), clash: FakeClash());
       await m.state.connect();
-      final starts = m.core.startCount;
-      m.clash.puts.clear();
-      await m.state.selectGroup('人工智能', 'direct');
+      var starts = m.core.startCount;
+      // auto -> node: selector only, no core restart.
+      await m.state.selectGroup('人工智能', '新加坡—02');
       expect(m.core.startCount, starts);
-      expect(m.clash.puts, [
+      starts = m.core.startCount;
+      m.clash.puts.clear();
+      // node -> direct crosses the boundary: DNS/QUIC rules in the
+      // generated config depend on it, so the core reconnects once.
+      await m.state.selectGroup('人工智能', 'direct');
+      expect(m.core.startCount, starts + 1);
+      // Selector switch first, then the reconnect reapplies every
+      // group's selection to the fresh core.
+      expect(
+        m.clash.puts.first,
         ('/proxies/${Uri.encodeComponent('人工智能')}', 'direct'),
-      ]);
+      );
       expect(m.state.groupSelections['人工智能'], 'direct');
       expect(m.state.storage.groupSelections['人工智能'], 'direct');
       expect(
@@ -918,6 +928,9 @@ class FakeClash {
   final List<(String, String)> puts = [];
   final Set<String> failTags = {};
 
+  /// Selector state as the core would report it: PUTs stick.
+  final Map<String, String> now = {'proxy': 'auto', '人工智能': 'auto'};
+
   ClashApi make(String secret, int port) {
     return ClashApi(
       secret,
@@ -933,9 +946,8 @@ class FakeClash {
         if (path == '/proxies' && req.method == 'GET') {
           return json({
             'proxies': {
-              'proxy': {'now': 'auto'},
+              for (final e in now.entries) e.key: {'now': e.value},
               'auto': {'now': '新加坡—01'},
-              '人工智能': {'now': 'auto'},
             },
           });
         }
@@ -944,6 +956,7 @@ class FakeClash {
           final name = (jsonDecode(req.body) as Map)['name'] as String? ?? '';
           puts.add((path, name));
           if (failTags.contains(tag)) return http.Response('', 500);
+          now[tag] = name;
           return http.Response('', 204);
         }
         if (path == '/group/auto/delay') {

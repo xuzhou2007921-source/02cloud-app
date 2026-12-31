@@ -32,6 +32,35 @@ class LoginResult {
 String _asString(Object? v, [String fallback = '']) =>
     v is String ? v : fallback;
 
+/// Registration field checks, mirroring the website's register()
+/// exactly so the app never sends a form the website would reject
+/// with a different message. Returns a plain-language error, or
+/// null when the form is ready to send. The website re-checks
+/// everything (invite validity, name/QQ already taken) — those
+/// answers come back as [PortalException] messages.
+String? validateRegistration({
+  required String inviteCode,
+  required String qqEmail,
+  required String username,
+  required String password,
+  required String confirmPassword,
+}) {
+  if (inviteCode.trim().isEmpty) return '请填写邀请码';
+  if (!RegExp(r'^[1-9][0-9]{4,10}@qq\.com$')
+      .hasMatch(qqEmail.trim().toLowerCase())) {
+    return '请输入正确的 QQ 邮箱（数字@qq.com）';
+  }
+  final name = username.trim();
+  if (!RegExp(r'^[A-Za-z0-9_]{3,20}$').hasMatch(name)) {
+    return '用户名需为 3-20 位字母、数字或下划线';
+  }
+  const reserved = {'admin', 'root', 'system', 'portal', 'support', 'api'};
+  if (reserved.contains(name.toLowerCase())) return '该用户名不可用';
+  if (password.length < 8) return '密码至少 8 位';
+  if (password != confirmPassword) return '两次输入的密码不一样';
+  return null;
+}
+
 /// Client for the portal /api/client/* endpoints. Portal base URL is the
 /// only hardcoded endpoint; node credentials come from /api/client/config
 /// at runtime.
@@ -49,6 +78,7 @@ class PortalApi {
     String path, {
     String? token,
     Map<String, dynamic>? body,
+    Map<String, String>? extraHeaders,
     Duration timeout = const Duration(seconds: 20),
   }) async {
     final uri = Uri.parse('$baseUrl$path');
@@ -56,6 +86,7 @@ class PortalApi {
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json',
       if (token != null) 'Authorization': 'Bearer $token',
+      ...?extraHeaders,
     };
     http.Response resp;
     try {
@@ -108,6 +139,73 @@ class PortalApi {
       isAdmin: user['is_admin'] == true,
       siteName: _asString(d['site_name'], '02 云'),
     );
+  }
+
+  /// Register a new account in-app, then log in with the same
+  /// credentials so the caller lands on the home page directly.
+  ///
+  /// Uses the website's existing POST /api/register, which is
+  /// guarded by a double-submit CSRF cookie: GET /api/me (anonymous)
+  /// issues `portal_csrf` in the body and as a cookie, and the
+  /// register POST must echo it in both the Cookie and the
+  /// X-Portal-CSRF header. That endpoint creates a browser session,
+  /// not a client token, so a normal client login follows. If the
+  /// website later adds POST /api/client/register returning a token
+  /// directly, this can collapse into one call.
+  Future<LoginResult> register({
+    required String inviteCode,
+    required String qqEmail,
+    required String username,
+    required String password,
+  }) async {
+    final meResp = await _rawGet('/api/me');
+    final csrf = _asString(meResp['csrf']);
+    if (csrf.isEmpty) {
+      throw PortalException('注册失败，请稍后再试');
+    }
+    await _request(
+      'POST',
+      '/api/register',
+      body: {
+        'username': username.trim(),
+        'password': password,
+        'invite_code': inviteCode.trim(),
+        'qq_email': qqEmail.trim().toLowerCase(),
+      },
+      extraHeaders: {'Cookie': 'portal_csrf=$csrf', 'X-Portal-CSRF': csrf},
+    );
+    try {
+      return await login(username.trim(), password);
+    } on PortalException {
+      // The account exists now; a login hiccup must not read as
+      // "registration failed" or the user retries and hits
+      // 用户名已被注册.
+      throw PortalException('注册成功，但自动登录没成功，请回到登录页手动登录');
+    }
+  }
+
+  /// GET that returns the decoded body without requiring
+  /// success=true semantics beyond a 200 (used for the anonymous
+  /// /api/me CSRF bootstrap).
+  Future<Map<String, dynamic>> _rawGet(String path) async {
+    http.Response resp;
+    try {
+      resp = await _client
+          .get(
+            Uri.parse('$baseUrl$path'),
+            headers: const {'Accept': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      throw PortalException('连接 02 云网站超时，请检查网络');
+    } catch (_) {
+      throw PortalException('连不上 02 云网站，请检查网络');
+    }
+    try {
+      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } catch (_) {}
+    throw PortalException('02 云网站返回异常（${resp.statusCode}）', resp.statusCode);
   }
 
   Future<MeInfo> me(

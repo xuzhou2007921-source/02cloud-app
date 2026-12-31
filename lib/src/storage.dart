@@ -23,6 +23,15 @@ class Storage {
     } catch (_) {
       _prefs = null;
     }
+    // Pink rebrand (3.0.0+301): first launch of this build forces
+    // light pink once, overriding a stored dark/system choice —
+    // same as the website. After that the user's own appearance
+    // choice is respected again.
+    if (_prefs != null &&
+        !(_prefs!.getBool('theme_force_light_20261231') ?? false)) {
+      await _prefs!.setString('theme_mode', 'light');
+      await _prefs!.setBool('theme_force_light_20261231', true);
+    }
   }
 
   bool get available => _prefs != null;
@@ -315,7 +324,7 @@ class Storage {
   Future<void> setAutoConnect(bool v) async =>
       _prefs?.setBool('auto_connect', v);
 
-  String get themeMode => _prefs?.getString('theme_mode') ?? 'system';
+  String get themeMode => _prefs?.getString('theme_mode') ?? 'light';
   Future<void> setThemeMode(String v) async =>
       _prefs?.setString('theme_mode', v);
 
