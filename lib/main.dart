@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+303```. Same-version
+/// Build number, matching pubspec's `+304```. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 303;
+const appBuild = 304;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -2032,9 +2032,11 @@ class _HomeTab extends StatelessWidget {
                 ),
               ),
             ),
-          ] else if (s.connected) ...[
-            const SizedBox(height: 10),
-            Center(child: _LatencyPill(state: s)),
+          ] else if (s.connected || s.hasProblem) ...[
+            if (s.connected) ...[
+              const SizedBox(height: 10),
+              Center(child: _LatencyPill(state: s)),
+            ],
             if (s.healthMessage != null) ...[
               const SizedBox(height: 8),
               Text(
@@ -2074,17 +2076,19 @@ class _HomeTab extends StatelessWidget {
                 ],
               ),
             ],
-            const SizedBox(height: 9),
-            Text(
-              s.trafficError
-                  ? '本次流量读不到（连接可能异常）'
-                  : '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: s.trafficError ? _amberOf(context) : _muted(context),
-                fontSize: 13,
+            if (s.connected) ...[
+              const SizedBox(height: 9),
+              Text(
+                s.trafficError
+                    ? '本次流量读不到（连接可能异常）'
+                    : '本次会话 ↑ ${fmtBytes(s.sessionTraffic.up)}   ↓ ${fmtBytes(s.sessionTraffic.down)}',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: s.trafficError ? _amberOf(context) : _muted(context),
+                  fontSize: 13,
+                ),
               ),
-            ),
+            ],
           ] else ...[
             const SizedBox(height: 8),
             Text(

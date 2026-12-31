@@ -22,6 +22,26 @@ import 'windows_platform.dart';
 ///   every probe failed — the UI must say so and offer recovery.
 enum HealthState { disconnected, connecting, checking, healthy, problem }
 
+/// 304 start/checking watchdog limits (pure, unit-tested).
+Duration? connectWatchdogLimit({
+  required bool transitioning,
+  required HealthState health,
+}) {
+  if (transitioning || health == HealthState.connecting) {
+    return const Duration(seconds: 30);
+  }
+  if (health == HealthState.checking) return const Duration(seconds: 60);
+  return null;
+}
+
+bool connectWatchdogShouldFire({
+  required bool transitioning,
+  required HealthState health,
+}) =>
+    transitioning ||
+    health == HealthState.connecting ||
+    health == HealthState.checking;
+
 /// Per-node latency state. The UI must never show 测速中 unless a
 /// test is actually running, nor a red dot for "not tested yet".
 enum LatencyStatus { untested, testing, ok, timeout, interfaceDown }
@@ -236,6 +256,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _lastCoreStartedAt;
   DateTime? _lastAutoReconnectAt;
   Timer? _deferredHealTimer;
+  Timer? _connectWatchdogTimer;
   Timer? _deferredNodeReconnectTimer;
 
   /// Recent reconnects (time + plain reason), newest last, kept in
@@ -471,6 +492,35 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
+  /// 304: a core wedged in starting (interface-monitor deadlock on
+  /// vivo PD2230) left the UI in checking forever with no way out.
+  /// Starting/connecting gets 30s, checking gets 60s; on expiry the
+  /// state falls to problem so the user can disconnect/reconnect.
+  void _armConnectWatchdog() {
+    _connectWatchdogTimer?.cancel();
+    final limit = connectWatchdogLimit(
+      transitioning: transitioning,
+      health: health,
+    );
+    if (limit == null) return;
+    _connectWatchdogTimer = Timer(limit, () {
+      if (_disposed) return;
+      if (health == HealthState.healthy ||
+          health == HealthState.disconnected ||
+          health == HealthState.problem) {
+        return;
+      }
+      if (connectWatchdogShouldFire(
+        transitioning: transitioning,
+        health: health,
+      )) {
+        health = HealthState.problem;
+        healthMessage = '连接启动超时，点重新连接试试';
+        notifyListeners();
+      }
+    });
+  }
+
   void _onCoreState(CoreState s) {
     final was = coreState;
     coreState = s;
@@ -522,6 +572,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _trafficTimer?.cancel();
       _healthTimer?.cancel();
     }
+    _armConnectWatchdog();
     if (Platform.isWindows) _updateTray();
     if (!_disposed) notifyListeners();
   }
@@ -570,6 +621,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     _healthTimer?.cancel();
     _nodesTimer?.cancel();
     _deferredHealTimer?.cancel();
+    _connectWatchdogTimer?.cancel();
     _deferredNodeReconnectTimer?.cancel();
     super.dispose();
   }
@@ -1091,6 +1143,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     health = HealthState.checking;
     healthMessage = '正在检查节点能不能用…';
+    _armConnectWatchdog();
     notifyListeners();
     await _applySelectionAndProbe(healInline: healInline);
   }
@@ -1174,6 +1227,12 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> toggle() async {
+    if (hasProblem && transitioning && !_opBusy) {
+      // Start-timeout escape hatch (304): never trap the user in a
+      // wedged starting state with no way to disconnect.
+      await disconnect();
+      return;
+    }
     if (transitioning || _opBusy) {
       _emitNotice(coreState == CoreState.stopping ? '正在断开，请稍等' : '正在连接，请稍等');
       return;
@@ -1251,6 +1310,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           clashReachable = true;
           health = HealthState.checking;
           healthMessage = '正在检查节点能不能用…';
+          _armConnectWatchdog();
           notifyListeners();
           await _probeHealth();
           return;

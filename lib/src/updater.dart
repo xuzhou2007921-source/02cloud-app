@@ -159,7 +159,9 @@ class Updater {
         resp = await _get(
           client,
           next,
-          token: next.host == uri.host ? token : null,
+          token: next.host == uri.host && next.scheme == uri.scheme
+              ? token
+              : null,
         );
         uri = next;
         hops++;
