@@ -1,0 +1,127 @@
+package com.portal02.cloud
+
+/**
+ * Pure interface-selection logic for the default-interface monitor,
+ * split out of CloudVpnService so it can be unit-tested on the JVM
+ * (no Android types here). The service gathers candidates from
+ * ConnectivityManager and feeds them in; every decision that used to
+ * be inline (tier preference, captive-portal exclusion, none-report
+ * debounce) lives here.
+ *
+ * Background (2026-12-31, Wi-Fi, 3.0.0+301): during a reconnect the
+ * monitor transiently saw zero usable candidates and reported
+ * "no interface" to the core; nothing re-checked afterwards, so the
+ * core stayed black-holed (no available network interface, 0B)
+ * until the next manual reconnect. The debounce decision below is
+ * the fix: never report none on the first empty sample, and keep a
+ * previously reported interface while re-checking.
+ */
+object InterfaceSelection {
+
+    /** How long an empty candidate set must persist before none is reported. */
+    const val NONE_DEBOUNCE_MS = 2_500L
+
+    /** Watchdog re-evaluation period while the monitor runs. */
+    const val WATCHDOG_MS = 20_000L
+
+    data class Candidate(
+        val name: String,
+        val index: Int,
+        val expensive: Boolean,
+        val validated: Boolean,
+        val captivePortal: Boolean,
+        val score: Int,
+        val isActive: Boolean = false
+    )
+
+    /**
+     * Pick within one tier: the system default network wins when it
+     * is among the candidates, otherwise the highest score.
+     */
+    fun select(
+        candidates: List<Candidate>,
+        requireValidated: Boolean,
+        excludeCaptivePortal: Boolean = false
+    ): Candidate? {
+        val tier = candidates.filter {
+            (!requireValidated || it.validated) &&
+                (!excludeCaptivePortal || !it.captivePortal)
+        }
+        if (tier.isEmpty()) return null
+        tier.firstOrNull { it.isActive }?.let { return it }
+        return tier.maxByOrNull { it.score }
+    }
+
+    /**
+     * Best interface to report to the core: VALIDATED first, then the
+     * best unvalidated non-captive-portal candidate (validation can
+     * lag or be blocked on a usable network; reporting none then
+     * black-holes everything), otherwise null.
+     */
+    fun selectDefault(candidates: List<Candidate>): Candidate? =
+        select(candidates, requireValidated = true)
+            ?: select(
+                candidates,
+                requireValidated = false,
+                excludeCaptivePortal = true
+            )
+
+    enum class NoneDecision {
+        /** Empty sample is still inside the debounce window: keep the
+         *  previous report (or stay silent) and re-check later. */
+        DEBOUNCE,
+
+        /** Empty set persisted past the debounce window: report none. */
+        REPORT_NONE,
+
+        /** None was already reported for this empty episode. */
+        ALREADY_REPORTED
+    }
+
+    /**
+     * Decide what an empty candidate set means.
+     *
+     * @param firstEmptyAtMs elapsed-realtime of the first empty sample
+     *   in this episode, or 0 when this is the first empty sample.
+     * @param nowMs current elapsed-realtime.
+     * @param noneAlreadyReported whether none was already sent for
+     *   this episode.
+     */
+    fun decideNone(
+        firstEmptyAtMs: Long,
+        nowMs: Long,
+        noneAlreadyReported: Boolean,
+        debounceMs: Long = NONE_DEBOUNCE_MS
+    ): NoneDecision = when {
+        noneAlreadyReported -> NoneDecision.ALREADY_REPORTED
+        firstEmptyAtMs <= 0L -> NoneDecision.DEBOUNCE
+        nowMs - firstEmptyAtMs < debounceMs -> NoneDecision.DEBOUNCE
+        else -> NoneDecision.REPORT_NONE
+    }
+
+    /**
+     * Why a network was rejected as a candidate, or null when it is
+     * usable. Logged (change-only) so a real-device log shows which
+     * filter dropped the Wi-Fi instead of a bare "no interface".
+     */
+    fun rejectionReason(
+        hasCapabilities: Boolean,
+        hasInternet: Boolean,
+        notVpn: Boolean,
+        transportVpn: Boolean,
+        hasLinkProperties: Boolean,
+        interfaceName: String?,
+        isTunName: Boolean,
+        index: Int
+    ): String? = when {
+        !hasCapabilities -> "no-capabilities"
+        !hasInternet -> "no-internet-capability"
+        !notVpn -> "vpn-capability"
+        transportVpn -> "vpn-transport"
+        !hasLinkProperties -> "no-link-properties"
+        interfaceName.isNullOrEmpty() -> "no-interface-name"
+        isTunName -> "tun-interface"
+        index <= 0 -> "no-interface-index"
+        else -> null
+    }
+}

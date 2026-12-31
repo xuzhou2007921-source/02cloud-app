@@ -54,6 +54,11 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "state" -> result.success(VpnState.state)
+                    "refreshInterface" -> {
+                        CloudVpnService.instance
+                            ?.refreshDefaultInterfaceFromApp()
+                        result.success(null)
+                    }
                     "ruleSetDir" -> result.success(extractRuleSets())
                     "logs" -> {
                         CoreLog.init(this)

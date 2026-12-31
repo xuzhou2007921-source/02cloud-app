@@ -190,6 +190,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _healthTimer;
   Timer? _nodesTimer;
   int _healthTick = 0;
+  DateTime? _lastInterfaceRefreshAt;
 
   /// Serializes connect/disconnect/mode-switch/reconnect so they can
   /// never race each other (P1-16). Rejected attempts get feedback.
@@ -1431,6 +1432,39 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return true;
     }
+    // Every node unreachable: before judging/healing, force the
+    // platform to re-evaluate and re-report the default interface
+    // (Android). A transient empty interface report during a
+    // reconnect black-holes all dials while nodes are fine
+    // (2026-12-31 Wi-Fi log: no available network interface, 0B);
+    // re-probing after the refresh can recover without a full
+    // reconnect. Throttled so a genuinely dead network does not
+    // get a forced re-report every probe tick.
+    final anyLatencyOk = latencyInfo.values.any(
+      (i) => i.status == LatencyStatus.ok,
+    );
+    if (!anyLatencyOk && core is InterfaceRefresher) {
+      final last = _lastInterfaceRefreshAt;
+      if (last == null ||
+          DateTime.now().difference(last) >= const Duration(seconds: 60)) {
+        _lastInterfaceRefreshAt = DateTime.now();
+        healthMessage = '节点都测不通，正在刷新网络出口后复测…';
+        notifyListeners();
+        await (core as InterfaceRefresher).refreshInterface();
+        await Future<void>.delayed(const Duration(seconds: 1));
+        if (!connected || stale()) return false;
+        ok = await refreshLatency();
+        if (!connected || stale()) return false;
+        if (_selectionOk(ok)) {
+          health = HealthState.healthy;
+          healthMessage = null;
+          lastProbeOkAt = DateTime.now();
+          _autoHealAttempted = false;
+          notifyListeners();
+          return true;
+        }
+      }
+    }
     health = HealthState.problem;
     final anyOk = latencyInfo.values.any((i) => i.status == LatencyStatus.ok);
     healthMessage = anyOk ? '当前节点连不上，可以换个节点试试' : '节点都连不上，请检查网络，或点重新连接';
@@ -1903,6 +1937,42 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> clearLogs() => core.clearLogs();
+
+  /// Account name shown in the upload preview; the server identifies
+  /// the account from the token, this is only for the user to see
+  /// whose log is being sent.
+  String get accountLabel => me?.username ?? storage.username ?? '未登录';
+
+  /// Upload the (sanitized) log text plus plain context. No
+  /// password/token/subscription material ever leaves in the
+  /// payload; the account is identified server-side by the token.
+  Future<void> uploadLogs(String logText) async {
+    final t = token;
+    if (t == null) {
+      throw PortalException('请先登录再上传日志');
+    }
+    // Tail-cap so a huge log cannot wedge the upload; the export
+    // header (version/node/mode/health) sits at the top, so keep
+    // head + tail when truncating.
+    var text = logText;
+    const maxChars = 200000;
+    if (text.length > maxChars) {
+      text =
+          '${text.substring(0, 4000)}\n…（日志太长，中间已省略）…\n'
+          '${text.substring(text.length - (maxChars - 4000))}';
+    }
+    await api.uploadLog(
+      t,
+      logText: text,
+      appVersion: appVersion.isEmpty ? '未知' : appVersion,
+      buildCode: appBuild,
+      platform: Platform.isWindows ? 'windows' : 'android',
+      osVersion: Platform.operatingSystemVersion,
+      node: currentNodeLabel,
+      mode: routeMode.label,
+      health: healthLabel,
+    );
+  }
 
   void _updateTray() {
     final label = transportLabel;

@@ -153,17 +153,65 @@ class PortalApi {
     required String password,
   }) async {
     final name = username.trim();
-    final d = await _request(
+    try {
+      final d = await _request(
+        'POST',
+        '/api/client/register',
+        body: {
+          'username': name,
+          'password': password,
+          'invite_code': inviteCode.trim(),
+          'qq_email': qqEmail.trim().toLowerCase(),
+        },
+      );
+      return _loginResult(d, name);
+    } on PortalException catch (e) {
+      // Timeout / network drop / 5xx after the request left the app:
+      // the account may already exist server-side. Say so plainly
+      // instead of inviting a second registration that then fails
+      // with 用户名已被注册 (Grok 301 review).
+      if (e.status == null || e.status! >= 500) {
+        throw PortalException(
+          '注册可能已经成功，只是没收到结果。请直接用刚才的用户名和密码登录试试；登录不了再重新注册。',
+          e.status,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  /// Upload sanitized connection logs for the admin to inspect.
+  /// The server identifies the account from the Bearer token, so
+  /// the payload carries no password/token/subscription material —
+  /// only the (already sanitized) log text and plain context.
+  /// Success returns ok with no ticket number (owner's choice).
+  Future<void> uploadLog(
+    String token, {
+    required String logText,
+    required String appVersion,
+    required int buildCode,
+    required String platform,
+    required String osVersion,
+    required String node,
+    required String mode,
+    required String health,
+  }) async {
+    await _request(
       'POST',
-      '/api/client/register',
+      '/api/client/log-upload',
+      token: token,
       body: {
-        'username': name,
-        'password': password,
-        'invite_code': inviteCode.trim(),
-        'qq_email': qqEmail.trim().toLowerCase(),
+        'log_text': logText,
+        'app_version': appVersion,
+        'build_code': buildCode,
+        'platform': platform,
+        'os_version': osVersion,
+        'node': node,
+        'mode': mode,
+        'health': health,
       },
+      timeout: const Duration(seconds: 30),
     );
-    return _loginResult(d, name);
   }
 
   Future<MeInfo> me(

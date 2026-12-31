@@ -14,6 +14,11 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import io.nekohasekai.libbox.BridgeOptions
@@ -68,6 +73,10 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         private const val ALERT_NOTIFICATION_ID = 2
 
         @Volatile private var setupDone = false
+
+        /** Running service instance, for app-triggered interface refresh. */
+        @Volatile var instance: CloudVpnService? = null
+            private set
 
         fun ensureSetup(ctx: Context) {
             if (setupDone) return
@@ -124,13 +133,38 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     @Volatile private var lastReportedValidated: Boolean? = null
     @Volatile private var lastUnderlyingNetwork: Network? = null
 
+    // Active-network cache maintained by the NetworkCallback (item 7):
+    // allNetworks is deprecated and some ROMs return it incomplete, so
+    // selection uses the union of this cache, activeNetwork and
+    // allNetworks. Networks reported lost are excluded until they are
+    // reported available again (allNetworks can lag behind onLost).
+    // Both sets are only touched under interfaceMonitorLock.
+    private val activeNetworksCache = mutableSetOf<Network>()
+    private val lostNetworks = mutableSetOf<Network>()
+
+    // None-report debounce state (item 1), under interfaceMonitorLock.
+    private var noneFirstSeenAtMs = 0L
+    private var noneReported = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var noneRecheckScheduled = false
+    private var watchdogGeneration = 0L
+
+    // Change-only rejection logging (item 5): network -> last reason.
+    private val lastRejectionByNetwork = mutableMapOf<Network, String?>()
+
     private val localDnsTransport: LocalDNSTransport by lazy {
-        LocalDnsTransport { selectNetwork(requireValidated = false)?.network }
+        LocalDnsTransport { selectDefaultInterface()?.network }
     }
 
     // ------------------------------------------------------------ lifecycle
 
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        instance = this
         CoreLog.init(this)
         try {
             return onStartCommandInner(intent)
@@ -195,6 +229,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         // Distinguish an explicit user stop (config already cleared,
         // nothing to restore) from system reclaim (keep the encrypted
         // config and the was_running restore flag so the START_STICKY
@@ -716,10 +751,18 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         interfaceMonitorLock.lock()
         try {
             lastUnderlyingNetwork = null
-            updateUnderlyingNetworksLocked()
+            // Item 3: force re-report after establish — the reconnect
+            // window is exactly when a transient empty sample used to
+            // stick. A delayed re-check covers networks that finish
+            // validating a moment later.
+            refreshDefaultInterfaceLocked("tun established", force = true)
         } finally {
             interfaceMonitorLock.unlock()
         }
+        mainHandler.postDelayed(
+            { refreshDefaultInterface("tun established recheck") },
+            1_500
+        )
         return pfd.detachFd()
     }
 
@@ -757,31 +800,75 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     private class NetCandidate(
         val network: Network,
-        val name: String,
-        val index: Int,
-        val expensive: Boolean,
-        val validated: Boolean,
-        val captivePortal: Boolean,
-        val score: Int
-    )
+        val info: InterfaceSelection.Candidate
+    ) {
+        val name get() = info.name
+        val index get() = info.index
+        val expensive get() = info.expensive
+        val validated get() = info.validated
+    }
 
     private fun isTunName(name: String): Boolean =
         name == myTunName || name.startsWith("tun") || name.startsWith("ppp")
 
-    private fun candidateFor(cm: ConnectivityManager, network: Network): NetCandidate? {
-        val caps = cm.getNetworkCapabilities(network) ?: return null
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return null
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return null
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
-        val lp = cm.getLinkProperties(network) ?: return null
-        val name = lp.interfaceName ?: return null
-        if (isTunName(name)) return null
-        val index = try {
+    /**
+     * Interface index: Os.if_nametoindex first (item 5) — on some
+     * domestic ROMs java.net enumeration misses wlan0 entirely
+     * (Android 11+), which used to drop the only Wi-Fi candidate.
+     * java.net getByName is the fallback; -1 when both fail.
+     */
+    private fun interfaceIndex(name: String): Int {
+        try {
+            val idx = Os.if_nametoindex(name)
+            if (idx > 0) return idx
+        } catch (_: ErrnoException) {
+        } catch (_: Exception) {
+        }
+        return try {
             java.net.NetworkInterface.getByName(name)?.index ?: -1
         } catch (_: Exception) {
             -1
         }
-        if (index <= 0) return null
+    }
+
+    /** Log a rejection reason only when it changes for that network. */
+    private fun logRejection(network: Network, name: String?, reason: String?) {
+        if (lastRejectionByNetwork[network] == reason) return
+        lastRejectionByNetwork[network] = reason
+        if (reason != null) {
+            CoreLog.w(
+                "interface candidate rejected: ${name ?: "?"} reason=$reason"
+            )
+        }
+    }
+
+    private fun candidateFor(
+        cm: ConnectivityManager,
+        network: Network,
+        active: Network?
+    ): NetCandidate? {
+        val caps = cm.getNetworkCapabilities(network)
+        val lp = if (caps == null) null else cm.getLinkProperties(network)
+        val name = lp?.interfaceName
+        val index = if (name.isNullOrEmpty()) -1 else interfaceIndex(name)
+        val reason = InterfaceSelection.rejectionReason(
+            hasCapabilities = caps != null,
+            hasInternet = caps?.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_INTERNET
+            ) == true,
+            notVpn = caps?.hasCapability(
+                NetworkCapabilities.NET_CAPABILITY_NOT_VPN
+            ) == true,
+            transportVpn = caps?.hasTransport(
+                NetworkCapabilities.TRANSPORT_VPN
+            ) == true,
+            hasLinkProperties = lp != null,
+            interfaceName = name,
+            isTunName = name != null && isTunName(name),
+            index = index
+        )
+        logRejection(network, name, reason)
+        if (reason != null || caps == null || name == null) return null
         val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         var score = when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 300
@@ -793,45 +880,80 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         score += minOf(caps.linkDownstreamBandwidthKbps / 1000, 50)
         return NetCandidate(
             network = network,
-            name = name,
-            index = index,
-            expensive = expensive,
-            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-            captivePortal = caps.hasCapability(
-                NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL
-            ),
-            score = score
+            info = InterfaceSelection.Candidate(
+                name = name,
+                index = index,
+                expensive = expensive,
+                validated = caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                ),
+                captivePortal = caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL
+                ),
+                score = score,
+                // Prefer the system default network when it is one of
+                // the (non-VPN) candidates. With our package excluded
+                // from the tunnel, activeNetwork is the underlying
+                // default; when the VPN itself is the default it is
+                // filtered out by the NOT_VPN check above.
+                isActive = network == active
+            )
         )
     }
 
-    private fun selectNetwork(
-        requireValidated: Boolean,
-        excludeCaptivePortal: Boolean = false
-    ): NetCandidate? {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
-        val candidates = mutableListOf<NetCandidate>()
-        for (network in cm.allNetworks) {
-            val candidate = candidateFor(cm, network) ?: continue
-            if (requireValidated && !candidate.validated) continue
-            if (excludeCaptivePortal && candidate.captivePortal) continue
-            candidates.add(candidate)
+    /**
+     * Networks to consider (item 7): union of the callback-maintained
+     * active cache, the system default and allNetworks (deprecated,
+     * incomplete on some ROMs), minus networks reported lost and not
+     * yet seen again. Caller must hold [interfaceMonitorLock] for the
+     * cache sets; candidate gathering itself is lock-free reads.
+     */
+    private fun candidateNetworks(cm: ConnectivityManager): Set<Network> {
+        val networks = mutableSetOf<Network>()
+        interfaceMonitorLock.lock()
+        try {
+            networks.addAll(activeNetworksCache)
+            networks.removeAll(lostNetworks)
+        } finally {
+            interfaceMonitorLock.unlock()
         }
-        if (candidates.isEmpty()) return null
-        // Prefer the system default network when it is one of the
-        // (non-VPN) candidates. With our package excluded from the
-        // tunnel, activeNetwork is the underlying default; when the
-        // VPN itself is the default it is filtered out above.
+        cm.activeNetwork?.let { networks.add(it) }
+        @Suppress("DEPRECATION")
+        networks.addAll(cm.allNetworks)
+        interfaceMonitorLock.lock()
+        try {
+            networks.removeAll(lostNetworks)
+        } finally {
+            interfaceMonitorLock.unlock()
+        }
+        return networks
+    }
+
+    private fun gatherCandidates(): List<NetCandidate> {
+        val cm = getSystemService(ConnectivityManager::class.java)
+            ?: return emptyList()
         val active = cm.activeNetwork
-        if (active != null) {
-            candidates.firstOrNull { it.network == active }?.let { return it }
-        }
-        return candidates.maxByOrNull { it.score }
+        return candidateNetworks(cm).mapNotNull { candidateFor(cm, it, active) }
+    }
+
+    /**
+     * Best interface to report to the core (see
+     * [InterfaceSelection.selectDefault]): VALIDATED first, then the
+     * best unvalidated non-captive-portal candidate, otherwise null.
+     * The same selection drives setUnderlyingNetworks and the local
+     * DNS transport (item 4) so all three agree on one network.
+     */
+    private fun selectDefaultInterface(): NetCandidate? {
+        val candidates = gatherCandidates()
+        val picked = InterfaceSelection.selectDefault(candidates.map { it.info })
+            ?: return null
+        return candidates.firstOrNull { it.info === picked }
     }
 
     /** Caller must hold [interfaceMonitorLock]. */
     private fun updateUnderlyingNetworksLocked() {
         if (!tunEstablished) return
-        val best = selectNetwork(requireValidated = false)
+        val best = selectDefaultInterface()
         if (best?.network == lastUnderlyingNetwork) return
         try {
             setUnderlyingNetworks(
@@ -847,16 +969,6 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
-    /**
-     * Best interface to report to the core: a VALIDATED candidate if
-     * one exists, otherwise the best unvalidated non-captive-portal
-     * candidate as a fallback, otherwise null (genuinely no usable
-     * physical network).
-     */
-    private fun selectDefaultInterface(): NetCandidate? =
-        selectNetwork(requireValidated = true)
-            ?: selectNetwork(requireValidated = false, excludeCaptivePortal = true)
-
     /** Report to the core listener; never let a dead listener crash us. */
     private fun notifyDefaultInterface(
         listener: InterfaceUpdateListener,
@@ -871,6 +983,12 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         false
     }
 
+    /** App-triggered force refresh (health check all-failed, item 2). */
+    fun refreshDefaultInterfaceFromApp() {
+        CoreLog.i("interface refresh requested by app health check")
+        refreshDefaultInterface("app health check", force = true)
+    }
+
     private fun refreshDefaultInterface(reason: String, force: Boolean = false) {
         interfaceMonitorLock.lock()
         try {
@@ -881,22 +999,69 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     /** Caller must hold [interfaceMonitorLock]. */
+    private fun scheduleNoneRecheckLocked() {
+        if (noneRecheckScheduled) return
+        noneRecheckScheduled = true
+        mainHandler.postDelayed({
+            interfaceMonitorLock.lock()
+            try {
+                noneRecheckScheduled = false
+            } finally {
+                interfaceMonitorLock.unlock()
+            }
+            refreshDefaultInterface("none debounce recheck")
+        }, InterfaceSelection.NONE_DEBOUNCE_MS + 100)
+    }
+
+    /** Caller must hold [interfaceMonitorLock]. */
     private fun refreshDefaultInterfaceLocked(reason: String, force: Boolean = false) {
         updateUnderlyingNetworksLocked()
         val listener = interfaceListener ?: return
         val best = selectDefaultInterface()
         if (best == null) {
-            if (force || lastReportedInterface != null) {
-                if (notifyDefaultInterface(listener, "", -1, false)) {
-                    lastReportedInterface = null
-                    lastReportedValidated = null
+            // Item 1: an empty sample during a reconnect is usually
+            // transient. Keep the previous report (never clear a
+            // working interface on one empty sample), re-check after
+            // the debounce window, and only report none when the
+            // empty set persists. The watchdog also retries, so a
+            // none report can never wedge the core permanently.
+            val now = SystemClock.elapsedRealtime()
+            if (noneFirstSeenAtMs == 0L) noneFirstSeenAtMs = now
+            when (
+                InterfaceSelection.decideNone(
+                    firstEmptyAtMs = noneFirstSeenAtMs,
+                    nowMs = now,
+                    noneAlreadyReported = noneReported
+                )
+            ) {
+                InterfaceSelection.NoneDecision.DEBOUNCE -> {
                     CoreLog.w(
-                        "no usable underlying network ($reason); reported none to core"
+                        "no usable underlying network ($reason); keeping " +
+                            "previous report ${lastReportedInterface ?: "none"} " +
+                            "and re-checking in ${InterfaceSelection.NONE_DEBOUNCE_MS}ms"
                     )
+                    scheduleNoneRecheckLocked()
                 }
+                InterfaceSelection.NoneDecision.REPORT_NONE -> {
+                    if (notifyDefaultInterface(listener, "", -1, false)) {
+                        noneReported = true
+                        lastReportedInterface = null
+                        lastReportedValidated = null
+                        CoreLog.w(
+                            "no usable underlying network persisted ($reason); " +
+                                "reported none to core"
+                        )
+                    } else {
+                        scheduleNoneRecheckLocked()
+                    }
+                }
+                InterfaceSelection.NoneDecision.ALREADY_REPORTED -> Unit
             }
             return
         }
+        // Candidate found: any none episode is over.
+        noneFirstSeenAtMs = 0L
+        noneReported = false
         // The validated flag is not passed to the core, so it is not
         // part of the dedupe key: an interface becoming validated (or
         // losing validation) must not trigger a redundant re-report
@@ -925,18 +1090,69 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         }
     }
 
+    /**
+     * Watchdog (item 2): while the monitor runs, re-evaluate the
+     * selection every [InterfaceSelection.WATCHDOG_MS] even without
+     * network callbacks, so a transient empty/wrong report heals by
+     * itself instead of waiting for a manual reconnect.
+     * Caller must hold [interfaceMonitorLock].
+     */
+    private fun startWatchdogLocked() {
+        val gen = ++watchdogGeneration
+        scheduleWatchdog(gen)
+    }
+
+    private fun scheduleWatchdog(gen: Long) {
+        mainHandler.postDelayed({
+            val alive = interfaceMonitorLock.tryLock().let { locked ->
+                if (!locked) {
+                    false
+                } else {
+                    try {
+                        gen == watchdogGeneration && interfaceListener != null
+                    } finally {
+                        interfaceMonitorLock.unlock()
+                    }
+                }
+            }
+            if (!alive) return@postDelayed
+            refreshDefaultInterface("watchdog")
+            scheduleWatchdog(gen)
+        }, InterfaceSelection.WATCHDOG_MS)
+    }
+
+    /** Caller must hold [interfaceMonitorLock]. */
+    private fun stopWatchdogLocked() {
+        watchdogGeneration++
+    }
+
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
         interfaceMonitorLock.lock()
         try {
             interfaceListener = listener
             lastReportedInterface = null
             lastReportedValidated = null
+            noneFirstSeenAtMs = 0L
+            noneReported = false
             val cm = getSystemService(ConnectivityManager::class.java)
             unregisterNetworkCallbacksLocked(cm)
             if (cm != null) {
+                // Seed the active cache so selection works even
+                // before the first callback fires.
+                @Suppress("DEPRECATION")
+                activeNetworksCache.addAll(cm.allNetworks)
+                cm.activeNetwork?.let { activeNetworksCache.add(it) }
                 val callback = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) =
+                    override fun onAvailable(network: Network) {
+                        interfaceMonitorLock.lock()
+                        try {
+                            activeNetworksCache.add(network)
+                            lostNetworks.remove(network)
+                        } finally {
+                            interfaceMonitorLock.unlock()
+                        }
                         refreshDefaultInterface("network available")
+                    }
 
                     override fun onLinkPropertiesChanged(
                         network: Network,
@@ -946,10 +1162,28 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                     override fun onCapabilitiesChanged(
                         network: Network,
                         caps: NetworkCapabilities
-                    ) = refreshDefaultInterface("capabilities changed")
+                    ) {
+                        interfaceMonitorLock.lock()
+                        try {
+                            activeNetworksCache.add(network)
+                            lostNetworks.remove(network)
+                        } finally {
+                            interfaceMonitorLock.unlock()
+                        }
+                        refreshDefaultInterface("capabilities changed")
+                    }
 
-                    override fun onLost(network: Network) =
+                    override fun onLost(network: Network) {
+                        interfaceMonitorLock.lock()
+                        try {
+                            activeNetworksCache.remove(network)
+                            lostNetworks.add(network)
+                            lastRejectionByNetwork.remove(network)
+                        } finally {
+                            interfaceMonitorLock.unlock()
+                        }
                         refreshDefaultInterface("network lost")
+                    }
                 }
                 val request = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -1002,6 +1236,7 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             // Always report the current interface once, even if callback
             // registration failed above.
             refreshDefaultInterfaceLocked("monitor start", force = true)
+            startWatchdogLocked()
         } finally {
             interfaceMonitorLock.unlock()
         }
@@ -1040,9 +1275,15 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         unregisterNetworkCallbacksLocked(
             getSystemService(ConnectivityManager::class.java)
         )
+        stopWatchdogLocked()
         interfaceListener = null
         lastReportedInterface = null
         lastReportedValidated = null
+        noneFirstSeenAtMs = 0L
+        noneReported = false
+        activeNetworksCache.clear()
+        lostNetworks.clear()
+        lastRejectionByNetwork.clear()
         CoreLog.i("default interface monitor stopped ($reason)")
     }
 
@@ -1063,70 +1304,131 @@ class CloudVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun getInterfaces(): NetworkInterfaceIterator {
+        // Item 6: ConnectivityManager LinkProperties is the primary
+        // source. java.net enumeration on Android 11+ (especially
+        // domestic ROMs) can miss wlan0, and then the core cannot
+        // find the very interface we reported as default
+        // ("no available network interface"). Enumeration is only a
+        // fallback for interfaces CM does not know, and a source of
+        // MTU values.
         val result = mutableListOf<NetworkInterface>()
-        val cm = getSystemService(ConnectivityManager::class.java)
-        val dnsByIface = mutableMapOf<String, List<String>>()
-        val gatewayByIface = mutableMapOf<String, List<String>>()
-        val typeByIface = mutableMapOf<String, Int>()
-        val meteredByIface = mutableMapOf<String, Boolean>()
+        val seenNames = mutableSetOf<String>()
         val vpnIfaceNames = mutableSetOf<String>()
-        for (network in cm.allNetworks) {
-            val lp = cm.getLinkProperties(network) ?: continue
-            val name = lp.interfaceName ?: continue
-            val caps = cm.getNetworkCapabilities(network)
-            val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
-                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true
-            if (isVpn || isTunName(name)) {
-                // Never offer the tunnel itself as an outbound interface.
-                vpnIfaceNames.add(name)
-                continue
+
+        // Enumeration snapshot for MTU / fallback addresses.
+        val enumByName = mutableMapOf<String, java.net.NetworkInterface>()
+        try {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                enumByName[iface.name] = iface
             }
-            dnsByIface[name] = lp.dnsServers.mapNotNull { it.hostAddress }
-            gatewayByIface[name] = lp.routes
-                .filter { it.isDefaultRoute }
-                .mapNotNull { it.gateway?.hostAddress }
-            typeByIface[name] = when {
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
-                    Libbox.InterfaceTypeWIFI
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ->
-                    Libbox.InterfaceTypeCellular
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true ->
-                    Libbox.InterfaceTypeEthernet
-                else -> Libbox.InterfaceTypeOther
-            }
-            meteredByIface[name] = caps?.hasCapability(
-                NetworkCapabilities.NET_CAPABILITY_NOT_METERED
-            ) != true
+        } catch (e: Exception) {
+            CoreLog.w("getInterfaces enumeration failed: ${e.message}")
         }
-        val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
-        while (ifaces.hasMoreElements()) {
-            val iface = ifaces.nextElement()
-            if (!iface.isUp || iface.isLoopback) continue
-            if (iface.name in vpnIfaceNames || isTunName(iface.name)) continue
+        fun enumAddresses(iface: java.net.NetworkInterface): List<String> {
             val addresses = mutableListOf<String>()
             for (addr in iface.interfaceAddresses) {
                 val host = addr.address?.hostAddress ?: continue
                 if (addr.address is Inet6Address && host.contains('%')) continue
                 addresses.add("$host/${addr.networkPrefixLength}")
             }
+            return addresses
+        }
+        fun mtuOf(name: String): Int = try {
+            enumByName[name]?.mtu ?: 1500
+        } catch (_: Exception) {
+            1500
+        }
+
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm != null) {
+            for (network in candidateNetworks(cm)) {
+                val lp = cm.getLinkProperties(network) ?: continue
+                val name = lp.interfaceName ?: continue
+                val caps = cm.getNetworkCapabilities(network)
+                val isVpn = caps?.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN
+                ) == true || caps?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_NOT_VPN
+                ) != true
+                if (isVpn || isTunName(name)) {
+                    // Never offer the tunnel itself as outbound.
+                    vpnIfaceNames.add(name)
+                    continue
+                }
+                if (!seenNames.add(name)) continue
+                var addresses = lp.linkAddresses.mapNotNull { la ->
+                    val host = la.address?.hostAddress ?: return@mapNotNull null
+                    if (la.address is Inet6Address && host.contains('%')) {
+                        null
+                    } else {
+                        "$host/${la.prefixLength}"
+                    }
+                }
+                if (addresses.isEmpty()) {
+                    addresses = enumByName[name]?.let { enumAddresses(it) }
+                        ?: emptyList()
+                }
+                if (addresses.isEmpty()) continue
+                val ni = NetworkInterface()
+                ni.index = interfaceIndex(name)
+                ni.setMTU(mtuOf(name))
+                ni.name = name
+                ni.addresses = StringListIterator(addresses)
+                ni.type = when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
+                        Libbox.InterfaceTypeWIFI
+                    caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_CELLULAR
+                    ) == true -> Libbox.InterfaceTypeCellular
+                    caps?.hasTransport(
+                        NetworkCapabilities.TRANSPORT_ETHERNET
+                    ) == true -> Libbox.InterfaceTypeEthernet
+                    else -> Libbox.InterfaceTypeOther
+                }
+                ni.setDNSServer(
+                    StringListIterator(
+                        lp.dnsServers.mapNotNull { it.hostAddress }
+                    )
+                )
+                ni.gateway = StringListIterator(
+                    lp.routes.filter { it.isDefaultRoute }
+                        .mapNotNull { it.gateway?.hostAddress }
+                )
+                ni.metered = caps?.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_NOT_METERED
+                ) != true
+                result.add(ni)
+            }
+        }
+        // Fallback: interfaces enumeration sees but CM did not list.
+        for ((name, iface) in enumByName) {
+            if (name in seenNames || name in vpnIfaceNames || isTunName(name)) {
+                continue
+            }
+            try {
+                if (!iface.isUp || iface.isLoopback) continue
+            } catch (_: Exception) {
+                continue
+            }
+            val addresses = enumAddresses(iface)
             if (addresses.isEmpty()) continue
             val ni = NetworkInterface()
             ni.index = iface.index
-            ni.setMTU(
-                try {
-                    iface.mtu
-                } catch (_: Exception) {
-                    1500
-                }
-            )
-            ni.name = iface.name
+            ni.setMTU(mtuOf(name))
+            ni.name = name
             ni.addresses = StringListIterator(addresses)
-            ni.type = typeByIface[iface.name] ?: Libbox.InterfaceTypeOther
-            ni.setDNSServer(StringListIterator(dnsByIface[iface.name] ?: emptyList()))
-            ni.gateway = StringListIterator(gatewayByIface[iface.name] ?: emptyList())
-            ni.metered = meteredByIface[iface.name] ?: false
+            ni.type = Libbox.InterfaceTypeOther
+            ni.setDNSServer(StringListIterator(emptyList()))
+            ni.gateway = StringListIterator(emptyList())
+            ni.metered = false
             result.add(ni)
+            seenNames.add(name)
         }
+        CoreLog.i(
+            "getInterfaces: ${result.map { "${it.name}#${it.index}" }}"
+        )
         return object : NetworkInterfaceIterator {
             private var i = 0
             override fun hasNext(): Boolean = i < result.size

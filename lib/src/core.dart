@@ -26,6 +26,15 @@ class StartPlan {
 
 typedef ConfigBuilder = String Function(StartPlan plan);
 
+/// Platforms that can force the OS default-interface selection to be
+/// re-evaluated and re-reported to the core (Android). Used when a
+/// health check finds every node unreachable: a transient empty
+/// interface report during reconnect used to black-hole all traffic
+/// until manual reconnect (2026-12-31 Wi-Fi log).
+abstract interface class InterfaceRefresher {
+  Future<void> refreshInterface();
+}
+
 /// Abstraction over the proxy core so Android (libbox in-process) and
 /// Windows (sing-box subprocess) share the UI/logic. Control plane
 /// (selector, latency, traffic) goes through the core's Clash API on
@@ -81,7 +90,7 @@ abstract class ProxyCore {
 /// Android implementation: talks to Kotlin VpnService + libbox over a
 /// MethodChannel/EventChannel pair (see android/.../MainActivity.kt,
 /// CloudVpnService.kt).
-class AndroidCore implements ProxyCore {
+class AndroidCore implements ProxyCore, InterfaceRefresher {
   static const _method = MethodChannel('com.portal02.cloud/core');
   static const _events = EventChannel('com.portal02.cloud/core_state');
 
@@ -134,6 +143,15 @@ class AndroidCore implements ProxyCore {
         _ => CoreState.stopped,
       });
     } catch (_) {}
+  }
+
+  @override
+  Future<void> refreshInterface() async {
+    try {
+      await _method.invokeMethod('refreshInterface');
+    } catch (_) {
+      // Best effort: the native watchdog retries on its own.
+    }
   }
 
   /// Returns true when VPN permission is granted (may show system dialog).

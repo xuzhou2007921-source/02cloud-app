@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+301`. Same-version
+/// Build number, matching pubspec's `+302`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 301;
+const appBuild = 302;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -803,6 +803,7 @@ class _RegisterPageState extends State<RegisterPage> {
   final _pass = TextEditingController();
   final _pass2 = TextEditingController();
   bool _showPass = false;
+  bool _submitting = false;
   String? _error;
 
   @override
@@ -814,6 +815,10 @@ class _RegisterPageState extends State<RegisterPage> {
   }
 
   Future<void> _register() async {
+    // Enter in the last field and the button both land here; a
+    // second submit while one is in flight used to race and report
+    // 用户名已被注册 for the account the first submit just created.
+    if (_submitting || widget.state.busy) return;
     final problem = validateRegistration(
       inviteCode: _invite.text,
       qqEmail: _qq.text,
@@ -826,7 +831,10 @@ class _RegisterPageState extends State<RegisterPage> {
       return;
     }
     FocusScope.of(context).unfocus();
-    setState(() => _error = null);
+    setState(() {
+      _error = null;
+      _submitting = true;
+    });
     try {
       await widget.state.register(
         inviteCode: _invite.text,
@@ -841,6 +849,8 @@ class _RegisterPageState extends State<RegisterPage> {
       if (mounted) setState(() => _error = e.message);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _submitting = false);
     }
   }
 
@@ -1006,9 +1016,9 @@ class _RegisterPageState extends State<RegisterPage> {
                   _FadeIn(
                     index: 6,
                     child: GradientButton(
-                      label: s.busy ? '注册中…' : '注册并登录',
-                      loading: s.busy,
-                      onPressed: s.busy ? null : _register,
+                      label: s.busy || _submitting ? '注册中…' : '注册并登录',
+                      loading: s.busy || _submitting,
+                      onPressed: s.busy || _submitting ? null : _register,
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -3491,6 +3501,18 @@ class _MeTab extends StatelessWidget {
                 ),
                 const Divider(indent: 51),
                 _SettingRow(
+                  icon: Icons.upload_outlined,
+                  title: '上传日志',
+                  subtitle: '直接发给管理员，不用复制',
+                  trailing: Icon(
+                    Icons.chevron_right,
+                    size: 19,
+                    color: _muted(context).withValues(alpha: .7),
+                  ),
+                  onTap: () => showLogUploadPreview(context, s),
+                ),
+                const Divider(indent: 51),
+                _SettingRow(
                   icon: Icons.system_update_outlined,
                   title: '检查更新',
                   subtitle: hasUpdate
@@ -3829,6 +3851,113 @@ class _SettingRow extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------- logs
+
+/// Preview-then-upload for connection logs: the user sees exactly
+/// what will be sent (account, version, node/mode/health and the
+/// sanitized log text) before confirming. No password/token/
+/// subscription material is in the payload; the server identifies
+/// the account from the login token.
+Future<void> showLogUploadPreview(
+  BuildContext context,
+  AppState state, [
+  String? preloadedLogs,
+]) async {
+  String logs;
+  try {
+    logs = preloadedLogs ?? await state.fetchLogs();
+  } catch (e) {
+    if (context.mounted) _snack(context, e.toString());
+    return;
+  }
+  if (!context.mounted) return;
+  if (logs.trim().isEmpty) {
+    _snack(context, '暂无日志，连接一次后再上传');
+    return;
+  }
+  var uploading = false;
+  await showDialog<void>(
+    context: context,
+    builder: (dialogContext) => StatefulBuilder(
+      builder: (dialogContext, setDialogState) => AlertDialog(
+        title: const Text('上传日志给管理员'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '账号：${state.accountLabel}\n'
+                '版本：${state.appVersionLabel} · 节点：${state.currentNodeLabel} · '
+                '模式：${state.routeMode.label} · 状态：${state.healthLabel}\n'
+                '日志已隐藏密码和节点地址，不含密码和订阅链接。',
+                style: TextStyle(
+                  color: _muted(dialogContext),
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: _muted(dialogContext).withValues(alpha: .08),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      logs,
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: uploading
+                ? null
+                : () => Navigator.of(dialogContext).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: uploading
+                ? null
+                : () async {
+                    setDialogState(() => uploading = true);
+                    try {
+                      await state.uploadLogs(logs);
+                      if (dialogContext.mounted) {
+                        Navigator.of(dialogContext).pop();
+                      }
+                      if (context.mounted) {
+                        _snack(context, '已上传，管理员能看到你的账号和日志');
+                      }
+                    } catch (e) {
+                      setDialogState(() => uploading = false);
+                      if (context.mounted) {
+                        _snack(
+                          context,
+                          e is PortalException ? e.message : '上传失败，请稍后再试',
+                        );
+                      }
+                    }
+                  },
+            child: Text(uploading ? '上传中…' : '确认上传'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 /// Sanitized core logs, copyable for support. Credentials/tokens/node
 /// addresses are stripped natively and again in Dart before display.
 class LogPage extends StatefulWidget {
@@ -3911,6 +4040,13 @@ class _LogPageState extends State<LogPage> {
                     },
             ),
             IconButton(
+              icon: const Icon(Icons.upload_outlined, size: 20),
+              tooltip: '上传日志',
+              onPressed: logs == null || logs.isEmpty
+                  ? null
+                  : () => showLogUploadPreview(context, widget.state, logs),
+            ),
+            IconButton(
               icon: const Icon(Icons.copy_outlined, size: 20),
               tooltip: '复制全部',
               onPressed: logs == null || logs.isEmpty
@@ -3942,7 +4078,7 @@ class _LogPageState extends State<LogPage> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 2, 20, 12),
                 child: Text(
-                  '已自动隐藏密码和节点地址，可放心复制发给管理员排查。',
+                  '已自动隐藏密码和节点地址。点右上角上传可以直接发给管理员，也可以复制。',
                   style: TextStyle(color: _muted(context), fontSize: 12.5),
                 ),
               ),
