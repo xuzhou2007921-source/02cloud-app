@@ -167,7 +167,14 @@ class PortalApi {
     if (token.isEmpty) {
       throw PortalException('登录失败，请稍后再试');
     }
-    final name = _asString(user['username']);
+    final name = _asString(user['username']).trim();
+    // Email login must never store the typed email as the username:
+    // without the canonical name from the server the login fails
+    // instead of falling back to the input text.
+    if (name.contains('@') ||
+        (name.isEmpty && fallbackName.contains('@'))) {
+      throw PortalException('登录没成功，请改用用户名登录试试');
+    }
     return LoginResult(
       token: token,
       tokenExpiresAt: switch (d['token_expires_at']) {
@@ -182,12 +189,16 @@ class PortalApi {
   }
 
   Future<LoginResult> login(String username, String password) async {
+    // The account field takes the username or the registered QQ
+    // email; emails are case-insensitive, usernames are sent as-is.
+    final account = username.trim();
+    final normalized = account.contains('@') ? account.toLowerCase() : account;
     final d = await _request(
       'POST',
       '/api/client/login',
-      body: {'username': username, 'password': password},
+      body: {'username': normalized, 'password': password},
     );
-    return _loginResult(d, username);
+    return _loginResult(d, normalized);
   }
 
   /// Current registration rules from the server, so the register

@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+311`. Same-version
+/// Build number, matching pubspec's `+312`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 311;
+const appBuild = 312;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -547,7 +547,7 @@ class _LoginPageState extends State<LoginPage> {
     // 308: Enter key / double tap while a login is in flight.
     if (widget.state.busy) return;
     if (_user.text.trim().isEmpty || _pass.text.isEmpty) {
-      setState(() => _error = '请输入用户名和密码');
+      setState(() => _error = '请输入用户名或 QQ 邮箱和密码');
       return;
     }
     FocusScope.of(context).unfocus();
@@ -670,11 +670,15 @@ class _LoginPageState extends State<LoginPage> {
                     child: TextField(
                       controller: _user,
                       autocorrect: false,
-                      autofillHints: const [AutofillHints.username],
+                      keyboardType: TextInputType.emailAddress,
+                      autofillHints: const [
+                        AutofillHints.username,
+                        AutofillHints.email,
+                      ],
                       textInputAction: TextInputAction.next,
                       style: const TextStyle(fontSize: 16),
                       decoration: const InputDecoration(
-                        hintText: '用户名',
+                        hintText: '用户名或 QQ 邮箱',
                         prefixIcon: Icon(Icons.person_outline, size: 21),
                       ),
                     ),
