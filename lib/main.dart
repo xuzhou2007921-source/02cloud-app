@@ -14,10 +14,10 @@ import 'src/windows_platform.dart';
 
 const appVersion = '3.0.0';
 
-/// Build number, matching pubspec's `+310`. Same-version
+/// Build number, matching pubspec's `+311`. Same-version
 /// re-releases bump only this; update detection compares it when
 /// the server reports a build_code for the same version.
-const appBuild = 310;
+const appBuild = 311;
 
 /// Desktop layout (side rail + centered column) applies on Windows
 /// wide windows only; Android keeps the phone UI at every size.
@@ -465,7 +465,7 @@ class _PressableState extends State<_Pressable> {
 class _FadeIn extends StatelessWidget {
   final Widget child;
   final int index;
-  const _FadeIn({required this.child, this.index = 0});
+  const _FadeIn({super.key, required this.child, this.index = 0});
   @override
   Widget build(BuildContext context) {
     return TweenAnimationBuilder<double>(
@@ -801,6 +801,7 @@ class RegisterPage extends StatefulWidget {
 class _RegisterPageState extends State<RegisterPage> {
   final _invite = TextEditingController();
   final _qq = TextEditingController();
+  final _code = TextEditingController();
   final _user = TextEditingController();
   final _pass = TextEditingController();
   final _pass2 = TextEditingController();
@@ -808,9 +809,118 @@ class _RegisterPageState extends State<RegisterPage> {
   bool _submitting = false;
   String? _error;
 
+  /// Server registration rules; null while loading or when the fetch
+  /// failed — the code field stays hidden then, and if the server
+  /// does require a code its error message (and the re-fetch below)
+  /// brings the field up instead of dead-ending the user.
+  RegisterConfig? _config;
+  bool _selfHealed = false;
+  bool _sendingCode = false;
+  int _cooldown = 0;
+  int _codeExpiresMinutes = 10;
+  Timer? _cooldownTimer;
+  String _codeSentTo = '';
+
+  bool get _codeRequired =>
+      (_config?.emailCodeRequired ?? false) && !(_config?.closed ?? false);
+
+  @override
+  void initState() {
+    super.initState();
+    _qq.addListener(_onQqChanged);
+    _loadConfig();
+  }
+
+  Future<void> _loadConfig() async {
+    try {
+      final config = await widget.state.fetchRegisterConfig();
+      // A late answer must not hide a code field the self-heal
+      // below already brought up.
+      if (mounted && !_selfHealed) setState(() => _config = config);
+    } catch (_) {
+      // Keep the plain form for now; _register retries the fetch
+      // before submitting, and the server error self-heals too.
+    }
+  }
+
+  void _onQqChanged() {
+    // The code is bound to the address it was sent to.
+    if (_qq.text.trim().toLowerCase() != _codeSentTo && _code.text.isNotEmpty) {
+      _code.clear();
+    }
+  }
+
+  void _startCooldown(int seconds) {
+    _cooldownTimer?.cancel();
+    setState(() => _cooldown = seconds.clamp(1, 600));
+    _cooldownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() => _cooldown -= 1);
+      if (_cooldown <= 0) timer.cancel();
+    });
+  }
+
+  void _showSendError(String message) {
+    // The inline error sits below the password fields, off-screen
+    // while the keyboard is up; mirror it in a SnackBar.
+    setState(() => _error = message);
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _sendCode() async {
+    if (_sendingCode || _cooldown > 0 || _submitting) return;
+    final qq = _qq.text.trim();
+    if (!qqEmailRegExp.hasMatch(qq.toLowerCase())) {
+      _showSendError('先填正确的 QQ 邮箱，再获取验证码');
+      return;
+    }
+    if ((_config?.inviteOnly ?? false) && _invite.text.trim().isEmpty) {
+      _showSendError('先填邀请码，再获取验证码');
+      return;
+    }
+    setState(() {
+      _error = null;
+      _sendingCode = true;
+    });
+    try {
+      final sent = await widget.state.sendEmailCode(
+        qqEmail: qq,
+        inviteCode: _invite.text,
+      );
+      if (!mounted) return;
+      _codeSentTo = qq.toLowerCase();
+      if (_qq.text.trim().toLowerCase() != _codeSentTo) _code.clear();
+      _codeExpiresMinutes = (sent.expiresInSeconds / 60).ceil().clamp(1, 60);
+      _startCooldown(sent.cooldownSeconds);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('验证码已发到你的 QQ 邮箱，$_codeExpiresMinutes 分钟内有效，没收到看一下垃圾箱'),
+        ),
+      );
+    } on PortalException catch (e) {
+      if (!mounted) return;
+      _showSendError(
+        e.message.contains('超时') ? '${e.message}，验证码可能已经发出，先看一下邮箱' : e.message,
+      );
+      if (e.retryAfter != null && e.retryAfter! > 0) {
+        _startCooldown(e.retryAfter!);
+      }
+    } catch (e) {
+      if (mounted) _showSendError('验证码没发出去，请稍后再试');
+    } finally {
+      if (mounted) setState(() => _sendingCode = false);
+    }
+  }
+
   @override
   void dispose() {
-    for (final c in [_invite, _qq, _user, _pass, _pass2]) {
+    _cooldownTimer?.cancel();
+    _qq.removeListener(_onQqChanged);
+    for (final c in [_invite, _qq, _code, _user, _pass, _pass2]) {
       c.dispose();
     }
     super.dispose();
@@ -820,37 +930,66 @@ class _RegisterPageState extends State<RegisterPage> {
     // Enter in the last field and the button both land here; a
     // second submit while one is in flight used to race and report
     // 用户名已被注册 for the account the first submit just created.
-    if (_submitting || widget.state.busy) return;
+    if (_submitting || _sendingCode || widget.state.busy) return;
+    // Claim the submit slot before any await (config retry below),
+    // so a double tap cannot run two registrations.
+    setState(() => _submitting = true);
+    // Config never arrived (fetch failed at page open): retry once
+    // now, so invite/closed/code rules are right before submitting.
+    if (_config == null) {
+      await _loadConfig();
+      if (!mounted) return;
+    }
     final problem = validateRegistration(
       inviteCode: _invite.text,
       qqEmail: _qq.text,
       username: _user.text,
       password: _pass.text,
       confirmPassword: _pass2.text,
+      emailCode: _code.text,
+      emailCodeRequired: _codeRequired,
+      inviteRequired: _config?.inviteOnly ?? false,
     );
     if (problem != null) {
-      setState(() => _error = problem);
+      setState(() {
+        _error = problem;
+        _submitting = false;
+      });
       return;
     }
     FocusScope.of(context).unfocus();
-    setState(() {
-      _error = null;
-      _submitting = true;
-    });
+    setState(() => _error = null);
     try {
       await widget.state.register(
         inviteCode: _invite.text,
         qqEmail: _qq.text,
         username: _user.text,
         password: _pass.text,
+        emailCode: _code.text,
       );
       if (mounted) {
         Navigator.of(context).popUntil((route) => route.isFirst);
       }
     } on PortalException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted) {
+        setState(() => _error = e.message);
+        // The server requires a code but this page did not know
+        // (config fetch failed, or the switch flipped after the
+        // page opened): show the code field so the user can finish
+        // here instead of starting over.
+        if (!_codeRequired && e.message.contains('验证码')) {
+          _selfHealed = true;
+          setState(
+            () => _config = RegisterConfig(
+              registrationMode: _config?.registrationMode ?? 'open',
+              emailCodeRequired: true,
+              adminQq: _config?.adminQq ?? '',
+            ),
+          );
+        }
+      }
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (mounted) setState(() => _error = '注册失败，请稍后再试');
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -859,6 +998,7 @@ class _RegisterPageState extends State<RegisterPage> {
   Widget _field(
     int index,
     TextEditingController controller, {
+    required String fieldKey,
     required String hint,
     required IconData icon,
     bool obscure = false,
@@ -867,8 +1007,11 @@ class _RegisterPageState extends State<RegisterPage> {
     TextInputAction action = TextInputAction.next,
     VoidCallback? onSubmitted,
     Widget? suffix,
+    int? maxLength,
+    List<TextInputFormatter>? inputFormatters,
   }) {
     return _FadeIn(
+      key: ValueKey(fieldKey),
       index: index,
       child: TextField(
         controller: controller,
@@ -878,11 +1021,14 @@ class _RegisterPageState extends State<RegisterPage> {
         autofillHints: autofillHints,
         textInputAction: action,
         onSubmitted: onSubmitted == null ? null : (_) => onSubmitted(),
+        maxLength: maxLength,
+        inputFormatters: inputFormatters,
         style: const TextStyle(fontSize: 16),
         decoration: InputDecoration(
           hintText: hint,
           prefixIcon: Icon(icon, size: 21),
           suffixIcon: suffix,
+          counterText: maxLength == null ? null : '',
         ),
       ),
     );
@@ -918,7 +1064,11 @@ class _RegisterPageState extends State<RegisterPage> {
                 children: [
                   _FadeIn(
                     child: Text(
-                      '填 QQ 邮箱就能注册，邀请码有就填、没有也能注册。注册完直接登录。',
+                      (_config?.closed ?? false)
+                          ? '现在暂停注册。已经有账号的可以直接登录。${(_config?.adminQq.isNotEmpty ?? false) ? '有问题联系管理员 QQ ${_config!.adminQq}。' : ''}'
+                          : (_config?.inviteOnly ?? false)
+                          ? '填邀请码和 QQ 邮箱注册${_codeRequired ? '，还要填邮箱验证码' : ''}。注册完直接登录。'
+                          : '填 QQ 邮箱就能注册，邀请码有就填、没有也能注册${_codeRequired ? '，还要填邮箱验证码' : ''}。注册完直接登录。',
                       style: TextStyle(color: _muted(context), fontSize: 14.5),
                     ),
                   ),
@@ -926,22 +1076,83 @@ class _RegisterPageState extends State<RegisterPage> {
                   _field(
                     1,
                     _invite,
-                    hint: '邀请码（选填）',
+                    fieldKey: 'invite',
+                    hint: (_config?.inviteOnly ?? false)
+                        ? '邀请码（必填）'
+                        : '邀请码（选填）',
                     icon: Icons.confirmation_number_outlined,
                   ),
                   const SizedBox(height: 13),
-                  _field(
-                    2,
-                    _qq,
-                    hint: 'QQ 邮箱（数字@qq.com）',
-                    icon: Icons.mail_outline,
-                    keyboardType: TextInputType.emailAddress,
-                    autofillHints: const [AutofillHints.email],
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: _field(
+                          2,
+                          _qq,
+                          fieldKey: 'qq',
+                          hint: _codeRequired ? 'QQ 邮箱' : 'QQ 邮箱（数字@qq.com）',
+                          icon: Icons.mail_outline,
+                          keyboardType: TextInputType.emailAddress,
+                          autofillHints: const [AutofillHints.email],
+                        ),
+                      ),
+                      if (_codeRequired) ...[
+                        const SizedBox(width: 10),
+                        _FadeIn(
+                          index: 2,
+                          child: SizedBox(
+                            height: 56,
+                            child: OutlinedButton(
+                              onPressed:
+                                  (_sendingCode || _cooldown > 0 || _submitting)
+                                  ? null
+                                  : _sendCode,
+                              child: Text(
+                                _sendingCode
+                                    ? '发送中…'
+                                    : _cooldown > 90
+                                    ? '${(_cooldown / 60).ceil()} 分钟后重发'
+                                    : _cooldown > 0
+                                    ? '$_cooldown 秒后重发'
+                                    : '获取验证码',
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
+                  if (_codeRequired) ...[
+                    const SizedBox(height: 13),
+                    _field(
+                      3,
+                      _code,
+                      fieldKey: 'code',
+                      hint: '邮箱验证码（6 位数字）',
+                      icon: Icons.pin_outlined,
+                      keyboardType: TextInputType.number,
+                      autofillHints: const [AutofillHints.oneTimeCode],
+                      maxLength: 6,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    ),
+                    const SizedBox(height: 6),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        '点「获取验证码」后，验证码会发到上面填的 QQ 邮箱，$_codeExpiresMinutes 分钟内有效。没收到先看垃圾箱。',
+                        style: TextStyle(
+                          color: _muted(context),
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 13),
                   _field(
                     3,
                     _user,
+                    fieldKey: 'user',
                     hint: '用户名（3-20 位字母、数字或下划线）',
                     icon: Icons.person_outline,
                     autofillHints: const [AutofillHints.newUsername],
@@ -950,6 +1161,7 @@ class _RegisterPageState extends State<RegisterPage> {
                   _field(
                     4,
                     _pass,
+                    fieldKey: 'pass',
                     hint: '密码（至少 8 位）',
                     icon: Icons.lock_outline,
                     obscure: !_showPass,
@@ -968,6 +1180,7 @@ class _RegisterPageState extends State<RegisterPage> {
                   _field(
                     5,
                     _pass2,
+                    fieldKey: 'pass2',
                     hint: '再输入一次密码',
                     icon: Icons.lock_outline,
                     obscure: !_showPass,
@@ -1018,9 +1231,18 @@ class _RegisterPageState extends State<RegisterPage> {
                   _FadeIn(
                     index: 6,
                     child: GradientButton(
-                      label: s.busy || _submitting ? '注册中…' : '注册并登录',
-                      loading: s.busy || _submitting,
-                      onPressed: s.busy || _submitting ? null : _register,
+                      label: (_config?.closed ?? false)
+                          ? '现在暂停注册'
+                          : s.busy || _submitting
+                          ? '注册中…'
+                          : '注册并登录',
+                      loading:
+                          (s.busy || _submitting) &&
+                          !(_config?.closed ?? false),
+                      onPressed:
+                          (s.busy || _submitting || (_config?.closed ?? false))
+                          ? null
+                          : _register,
                     ),
                   ),
                   const SizedBox(height: 16),

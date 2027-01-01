@@ -813,14 +813,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     required String qqEmail,
     required String username,
     required String password,
+    String emailCode = '',
   }) => _authenticate(
     () => api.register(
       inviteCode: inviteCode,
       qqEmail: qqEmail,
       username: username,
       password: password,
+      emailCode: emailCode,
     ),
   );
+
+  /// Registration rules (mode + email-code requirement) for the
+  /// register page; thin pass-through, no auth state involved.
+  Future<RegisterConfig> fetchRegisterConfig() => api.fetchRegisterConfig();
+
+  /// Mail a registration code to the QQ email; returns the resend
+  /// cooldown and code lifetime in seconds.
+  Future<({int cooldownSeconds, int expiresInSeconds})> sendEmailCode({
+    required String qqEmail,
+    required String inviteCode,
+  }) => api.sendEmailCode(qqEmail: qqEmail, inviteCode: inviteCode);
 
   Future<void> _authenticate(Future<LoginResult> Function() attempt) async {
     // 308: mutex — double Enter / double tap must not run two

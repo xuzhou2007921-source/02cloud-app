@@ -8,10 +8,32 @@ import 'models.dart';
 class PortalException implements Exception {
   final String message;
   final int? status;
-  PortalException(this.message, [this.status]);
+
+  /// Seconds to wait before retrying, when the server sent
+  /// retry_after (email-code resend cooldown).
+  final int? retryAfter;
+  PortalException(this.message, [this.status, this.retryAfter]);
   bool get isAuth => status == 401;
   @override
   String toString() => message;
+}
+
+/// What the register page needs to match the server's current rules:
+/// registration mode (open/invite/closed) and whether an email
+/// verification code is required. Fetched from the public
+/// GET /api/register-config; an older server without that endpoint
+/// (404) means no code was required when it shipped.
+class RegisterConfig {
+  final String registrationMode;
+  final bool emailCodeRequired;
+  final String adminQq;
+  const RegisterConfig({
+    this.registrationMode = 'open',
+    this.emailCodeRequired = false,
+    this.adminQq = '',
+  });
+  bool get closed => registrationMode == 'closed';
+  bool get inviteOnly => registrationMode == 'invite';
 }
 
 class LoginResult {
@@ -38,16 +60,33 @@ String _asString(Object? v, [String fallback = '']) =>
 /// null when the form is ready to send. The website re-checks
 /// everything (invite validity when one is given, name/QQ taken) — those
 /// answers come back as [PortalException] messages.
+/// QQ email shape the website accepts (digits@qq.com).
+final qqEmailRegExp = RegExp(r'^[1-9][0-9]{4,10}@qq\.com$');
+
 String? validateRegistration({
   required String inviteCode,
   required String qqEmail,
   required String username,
   required String password,
   required String confirmPassword,
+  String emailCode = '',
+  bool emailCodeRequired = false,
+  bool inviteRequired = false,
 }) {
-  if (!RegExp(r'^[1-9][0-9]{4,10}@qq\.com$')
-      .hasMatch(qqEmail.trim().toLowerCase())) {
+  if (inviteRequired && inviteCode.trim().isEmpty) {
+    return '请输入邀请码';
+  }
+  if (!qqEmailRegExp.hasMatch(qqEmail.trim().toLowerCase())) {
     return '请输入正确的 QQ 邮箱（数字@qq.com）';
+  }
+  if (emailCodeRequired) {
+    final code = emailCode.trim();
+    if (code.isEmpty) {
+      return '请先点「获取验证码」，再填邮箱里收到的 6 位数字';
+    }
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+      return '验证码是 6 位数字，请检查后重新输入';
+    }
   }
   final name = username.trim();
   if (!RegExp(r'^[A-Za-z0-9_]{3,20}$').hasMatch(name)) {
@@ -110,6 +149,11 @@ class PortalApi {
       throw PortalException(
         err.isNotEmpty ? err : '请求失败（${resp.statusCode}）',
         resp.statusCode,
+        switch (data['retry_after']) {
+          num n => n.toInt(),
+          String v => int.tryParse(v.trim()),
+          _ => null,
+        },
       );
     }
     return data;
@@ -146,6 +190,62 @@ class PortalApi {
     return _loginResult(d, username);
   }
 
+  /// Current registration rules from the server, so the register
+  /// page shows the invite/email-code fields only when they apply.
+  /// A 404 means an older server that predates email codes.
+  Future<RegisterConfig> fetchRegisterConfig() async {
+    try {
+      final d = await _request('GET', '/api/register-config');
+      final mode = _asString(
+        d['registration_mode'],
+        'open',
+      ).trim().toLowerCase();
+      final requiredRaw = d['email_code_required'];
+      return RegisterConfig(
+        registrationMode: const {'open', 'invite', 'closed'}.contains(mode)
+            ? mode
+            : 'open',
+        emailCodeRequired:
+            requiredRaw == true || requiredRaw == 1 || requiredRaw == 'true',
+        adminQq: switch (d['admin_qq']) {
+          num n => n.toInt().toString(),
+          _ => _asString(d['admin_qq']),
+        },
+      );
+    } on PortalException catch (e) {
+      if (e.status == 404) return const RegisterConfig();
+      rethrow;
+    }
+  }
+
+  /// Ask the server to mail a 6-digit registration code to the QQ
+  /// email. Returns the resend cooldown and code lifetime, both in
+  /// seconds. Server errors (cooldown, daily caps, invite problems)
+  /// arrive as plain-language [PortalException] messages; a
+  /// cooldown also carries retryAfter.
+  Future<({int cooldownSeconds, int expiresInSeconds})> sendEmailCode({
+    required String qqEmail,
+    required String inviteCode,
+  }) async {
+    final d = await _request(
+      'POST',
+      '/api/client/register/email-code',
+      body: {
+        'qq_email': qqEmail.trim().toLowerCase(),
+        'invite_code': inviteCode.trim(),
+      },
+    );
+    int seconds(Object? raw, int fallback) => switch (raw) {
+      num n => n.toInt(),
+      String v => int.tryParse(v.trim()) ?? fallback,
+      _ => fallback,
+    };
+    return (
+      cooldownSeconds: seconds(d['cooldown_seconds'], 60),
+      expiresInSeconds: seconds(d['expires_in_seconds'], 600),
+    );
+  }
+
   /// Register a new account in-app and land logged in: the website's
   /// POST /api/client/register validates like the web form (invite
   /// code optional while registration is open) and returns a client
@@ -155,6 +255,7 @@ class PortalApi {
     required String qqEmail,
     required String username,
     required String password,
+    String emailCode = '',
   }) async {
     final name = username.trim();
     try {
@@ -166,6 +267,7 @@ class PortalApi {
           'password': password,
           'invite_code': inviteCode.trim(),
           'qq_email': qqEmail.trim().toLowerCase(),
+          'email_code': emailCode.trim(),
         },
       );
       return _loginResult(d, name);

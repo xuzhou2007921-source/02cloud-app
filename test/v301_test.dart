@@ -83,6 +83,7 @@ void main() {
         'password': 'password8',
         'invite_code': 'ABCD-EFGH-IJKL',
         'qq_email': '123456@qq.com',
+        'email_code': '',
       });
     });
 
